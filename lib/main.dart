@@ -6,6 +6,8 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:gal/gal.dart';
 import 'package:google_mlkit_face_detection/google_mlkit_face_detection.dart';
+import 'package:google_mlkit_object_detection/google_mlkit_object_detection.dart';
+import 'package:google_mlkit_pose_detection/google_mlkit_pose_detection.dart';
 import 'package:open_filex/open_filex.dart';
 import 'package:permission_handler/permission_handler.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -37,7 +39,6 @@ class GimbalApp extends StatelessWidget {
   }
 }
 
-enum TrackMode { off, vlog, esporte }
 
 class CameraScreen extends StatefulWidget {
   const CameraScreen({super.key});
@@ -56,6 +57,14 @@ class _CameraScreenState extends State<CameraScreen> with WidgetsBindingObserver
       minFaceSize: 0.08,
     ),
   );
+  final poseDetector = PoseDetector(options: PoseDetectorOptions());
+  final objectDetector = ObjectDetector(
+    options: ObjectDetectorOptions(
+      mode: DetectionMode.stream,
+      classifyObjects: false,
+      multipleObjects: true,
+    ),
+  );
 
   List<CameraDescription> cams = [];
   int camIdx = 0;
@@ -63,7 +72,8 @@ class _CameraScreenState extends State<CameraScreen> with WidgetsBindingObserver
 
   // ajustes
   bool photoMode = false;
-  TrackMode trackMode = TrackMode.off;
+  TrackTarget target = TrackTarget.off;
+  bool fastMove = false;
   int timerSec = 0;
   bool showGrid = true;
   int resIdx = 1; // 0 HD, 1 Full HD, 2 4K
@@ -93,16 +103,17 @@ class _CameraScreenState extends State<CameraScreen> with WidgetsBindingObserver
   DateTime lastHist = DateTime.fromMillisecondsSinceEpoch(0);
 
   // tracking
-  int? trackId;
-  Rect? faceBox;
-  List<Face> lastFaces = [];
+  int? trackId; // rosto ou objeto escolhido
+  Rect? mainBox; // o que está sendo seguido
+  List<Rect> otherBoxes = [];
+  List<(Rect, int?)> candidates = []; // para escolher tocando na tela
   Size? imgSize;
 
   Timer? tick;
   DateTime lastTick = DateTime.now();
   int idleSends = 0;
 
-  bool get tracking => trackMode != TrackMode.off;
+  bool get tracking => target != TrackTarget.off;
   bool get _isFront => cams.isNotEmpty && cams[camIdx].lensDirection == CameraLensDirection.front;
 
   @override
@@ -151,6 +162,8 @@ class _CameraScreenState extends State<CameraScreen> with WidgetsBindingObserver
     focusHide?.cancel();
     ctrl?.dispose();
     detector.close();
+    poseDetector.close();
+    objectDetector.close();
     super.dispose();
   }
 
@@ -232,10 +245,7 @@ class _CameraScreenState extends State<CameraScreen> with WidgetsBindingObserver
     if (recording || cams.length < 2) return;
     HapticFeedback.selectionClick();
     camIdx = (camIdx + 1) % cams.length;
-    faceBox = null;
-    trackId = null;
-    lastFaces = [];
-    tracker.reset();
+    _clearTrack();
     await _startCamera();
   }
 
@@ -393,45 +403,124 @@ class _CameraScreenState extends State<CameraScreen> with WidgetsBindingObserver
         bytesPerRow: plane.bytesPerRow,
       ),
     );
-
-    final faces = await detector.processImage(input);
     final sideways = rot == InputImageRotation.rotation90deg || rot == InputImageRotation.rotation270deg;
     final upright = sideways
         ? Size(img.height.toDouble(), img.width.toDouble())
         : Size(img.width.toDouble(), img.height.toDouble());
 
+    Rect? main;
+    var others = <Rect>[];
+    var cands = <(Rect, int?)>[];
+    Offset? center;
+
+    switch (target) {
+      case TrackTarget.off:
+        return;
+      case TrackTarget.rosto:
+        final faces = await detector.processImage(input);
+        cands = [for (final f in faces) (f.boundingBox, f.trackingId)];
+        final pick = _pick(cands);
+        if (pick != null) {
+          main = pick.$1;
+          trackId = pick.$2;
+          others = [for (final c in cands) if (c.$1 != main) c.$1];
+        }
+      case TrackTarget.grupo:
+        final faces = await detector.processImage(input);
+        if (faces.isNotEmpty) {
+          var u = faces.first.boundingBox;
+          for (final f in faces) {
+            u = u.expandToInclude(f.boundingBox);
+          }
+          main = u.inflate(20);
+          others = [for (final f in faces) f.boundingBox];
+        }
+      case TrackTarget.corpo:
+        final poses = await poseDetector.processImage(input);
+        if (poses.isNotEmpty) {
+          final lm = poses.first.landmarks;
+          final pts = [
+            for (final l in lm.values)
+              if (l.likelihood > 0.5) Offset(l.x, l.y)
+          ];
+          if (pts.length >= 4) {
+            var r = Rect.fromPoints(pts.first, pts.first);
+            for (final p in pts) {
+              r = r.expandToInclude(Rect.fromPoints(p, p));
+            }
+            main = r;
+            // centro do tronco (ombros + quadril) quando aparecem
+            final torso = [
+              PoseLandmarkType.leftShoulder,
+              PoseLandmarkType.rightShoulder,
+              PoseLandmarkType.leftHip,
+              PoseLandmarkType.rightHip,
+            ].map((k) => lm[k]).where((l) => l != null && l.likelihood > 0.5).toList();
+            if (torso.length >= 2) {
+              final cx = torso.map((l) => l!.x).reduce((a, b) => a + b) / torso.length;
+              final cy = torso.map((l) => l!.y).reduce((a, b) => a + b) / torso.length;
+              center = Offset(cx, cy);
+            }
+          }
+        }
+      case TrackTarget.objeto:
+        final objs = await objectDetector.processImage(input);
+        cands = [for (final o in objs) (o.boundingBox, o.trackingId)];
+        final pick = _pick(cands);
+        if (pick != null) {
+          main = pick.$1;
+          trackId = pick.$2;
+          others = [for (final c in cands) if (c.$1 != main) c.$1];
+        }
+    }
+
     if (!mounted) return;
-    lastFaces = faces;
     imgSize = upright;
-    if (faces.isEmpty) {
-      setState(() => faceBox = null);
-      return;
+    candidates = cands;
+    if (main != null) {
+      final c = center ?? main.center;
+      tracker.onFace((c.dx / upright.width) * 2 - 1, (c.dy / upright.height) * 2 - 1);
     }
-    faces.sort((a, b) => (b.boundingBox.width * b.boundingBox.height)
-        .compareTo(a.boundingBox.width * a.boundingBox.height));
-    var f = faces.first;
+    setState(() {
+      mainBox = main;
+      otherBoxes = others;
+    });
+  }
+
+  /// Mantém o alvo escolhido; se ele sumir, pega o maior.
+  (Rect, int?)? _pick(List<(Rect, int?)> list) {
+    if (list.isEmpty) return null;
     if (trackId != null) {
-      final same = faces.where((x) => x.trackingId == trackId);
-      if (same.isNotEmpty) f = same.first;
+      for (final c in list) {
+        if (c.$2 == trackId) return c;
+      }
     }
-    trackId = f.trackingId;
-    final b = f.boundingBox;
-    tracker.onFace((b.center.dx / upright.width) * 2 - 1, (b.center.dy / upright.height) * 2 - 1);
-    setState(() => faceBox = b);
+    final sorted = [...list]..sort((a, b) =>
+        (b.$1.width * b.$1.height).compareTo(a.$1.width * a.$1.height));
+    return sorted.first;
+  }
+
+  void _clearTrack() {
+    trackId = null;
+    mainBox = null;
+    otherBoxes = [];
+    candidates = [];
+    tracker.reset();
+    idleSends = 0;
   }
 
   /// Toque na tela: com o seguir ligado escolhe o rosto; senão, foca e mede a luz ali.
   Future<void> _onPreviewTap(TapUpDetails d, Size size) async {
     final s = imgSize;
-    if (tracking && s != null && lastFaces.isNotEmpty) {
+    if (tracking && s != null && candidates.isNotEmpty) {
       var x = d.localPosition.dx;
       if (_isFront) x = size.width - x;
       final p = Offset(x * s.width / size.width, d.localPosition.dy * s.height / size.height);
-      for (final f in lastFaces) {
-        if (f.boundingBox.inflate(40).contains(p)) {
+      for (final c in candidates) {
+        if (c.$1.inflate(40).contains(p)) {
           HapticFeedback.mediumImpact();
-          setState(() => trackId = f.trackingId);
-          _toast('Seguindo esta pessoa');
+          setState(() => trackId = c.$2);
+          _toast(target == TrackTarget.objeto ? 'Seguindo este objeto' : 'Seguindo esta pessoa');
           return;
         }
       }
@@ -478,16 +567,27 @@ class _CameraScreenState extends State<CameraScreen> with WidgetsBindingObserver
     gimbal.sendSpeed(128 + (px * 127).round(), 128 + (py * 127).round());
   }
 
-  void _cycleTrack() {
+  void _setTarget(TrackTarget tg, bool fast) {
     HapticFeedback.selectionClick();
     setState(() {
-      trackMode = TrackMode.values[(trackMode.index + 1) % TrackMode.values.length];
-      tracker.profile = trackMode == TrackMode.esporte ? esporteProfile : vlogProfile;
-      trackId = null;
-      faceBox = null;
-      tracker.reset();
-      idleSends = 0;
+      target = tg;
+      fastMove = fast;
+      tracker.profile = fast ? esporteProfile : vlogProfile;
+      _clearTrack();
     });
+    if (tg == TrackTarget.objeto) _toast('Toque no objeto que você quer seguir');
+  }
+
+  void _openTrackSheet() {
+    showModalBottomSheet(
+      context: context,
+      backgroundColor: painel,
+      builder: (ctx) => TrackSheet(
+        target: target,
+        fast: fastMove,
+        onChanged: (tg, fast) => _setTarget(tg, fast),
+      ),
+    );
   }
 
   // ---------------- Captura ----------------
@@ -682,11 +782,9 @@ class _CameraScreenState extends State<CameraScreen> with WidgetsBindingObserver
   @override
   Widget build(BuildContext context) {
     final c = ctrl;
-    final trackLabel = switch (trackMode) {
-      TrackMode.off => 'Desligado',
-      TrackMode.vlog => 'Vlog (suave)',
-      TrackMode.esporte => 'Esporte (rápido)',
-    };
+    final trackLabel = tracking
+        ? '${trackTargetName(target)} · ${fastMove ? 'rápido' : 'suave'}'
+        : 'Desligado';
 
     return Scaffold(
       backgroundColor: Colors.black,
@@ -709,7 +807,8 @@ class _CameraScreenState extends State<CameraScreen> with WidgetsBindingObserver
                               child: CustomPaint(
                                 size: box.biggest,
                                 painter: OverlayPainter(
-                                  box: tracking ? faceBox : null,
+                                  box: tracking ? mainBox : null,
+                                  others: tracking ? otherBoxes : const [],
                                   imageSize: imgSize,
                                   mirror: _isFront,
                                   grid: showGrid,
@@ -820,17 +919,12 @@ class _CameraScreenState extends State<CameraScreen> with WidgetsBindingObserver
                       ),
                       const Spacer(),
                       InfoCard(
-                        title: 'Seguir pessoa',
-                        width: 170,
-                        onTap: _cycleTrack,
+                        title: 'Rastreio de IA',
+                        width: 190,
+                        onTap: _openTrackSheet,
                         child: Row(
                           children: [
-                            Icon(
-                              trackMode == TrackMode.esporte
-                                  ? Icons.directions_run
-                                  : (tracking ? Icons.face_retouching_natural : Icons.person_off_outlined),
-                              color: tracking ? amarelo : Colors.white70,
-                            ),
+                            Icon(trackTargetIcon(target), color: tracking ? amarelo : Colors.white70),
                             const SizedBox(width: 8),
                             Expanded(
                               child: Text(trackLabel,
@@ -875,14 +969,10 @@ class _CameraScreenState extends State<CameraScreen> with WidgetsBindingObserver
                   SideIcon(icon: Icons.exposure, active: ev != 0, onTap: _evSheet),
                   RecButton(recording: recording, photo: photoMode, onTap: _shutter),
                   SideIcon(
-                    icon: tracking ? Icons.person_pin_circle : Icons.person_search,
-                    tag: switch (trackMode) {
-                      TrackMode.off => null,
-                      TrackMode.vlog => 'V',
-                      TrackMode.esporte => 'E',
-                    },
+                    icon: trackTargetIcon(target),
+                    tag: tracking ? (fastMove ? 'R' : 'S') : null,
                     active: tracking,
-                    onTap: _cycleTrack,
+                    onTap: _openTrackSheet,
                   ),
                   SideIcon(icon: Icons.flip_camera_android_outlined, onTap: _switchCamera),
                 ],
