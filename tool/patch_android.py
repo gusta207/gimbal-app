@@ -52,3 +52,48 @@ for name in ("build.gradle.kts", "build.gradle"):
         )
     g.write_text(t, encoding="utf-8")
     print("Gradle ajustado:", name)
+
+# --- Força as bibliotecas (plugins) a compilar com o Android SDK 36 ---
+root_kts = android / "build.gradle.kts"
+root_groovy = android / "build.gradle"
+marker = "// patch: compileSdk dos plugins"
+if root_kts.exists():
+    t = root_kts.read_text(encoding="utf-8")
+    if marker not in t:
+        t += """
+""" + marker + """
+subprojects {
+    val forceSdk: Project.() -> Unit = {
+        val ext = extensions.findByName("android")
+        if (ext != null && name != "app") {
+            try {
+                ext.javaClass.getMethod("setCompileSdk", Int::class.javaObjectType).invoke(ext, 36)
+            } catch (e: Exception) {
+                try {
+                    ext.javaClass.getMethod("compileSdkVersion", Int::class.javaPrimitiveType).invoke(ext, 36)
+                } catch (e2: Exception) {
+                }
+            }
+        }
+    }
+    if (state.executed) forceSdk() else afterEvaluate { forceSdk() }
+}
+"""
+        root_kts.write_text(t, encoding="utf-8")
+        print("compileSdk dos plugins forçado (kts)")
+elif root_groovy.exists():
+    t = root_groovy.read_text(encoding="utf-8")
+    if marker not in t:
+        t += """
+""" + marker + """
+subprojects { p ->
+    def force = {
+        if (p.name != 'app' && p.hasProperty('android')) {
+            p.android.compileSdkVersion 36
+        }
+    }
+    if (p.state.executed) { force() } else { p.afterEvaluate { force() } }
+}
+"""
+        root_groovy.write_text(t, encoding="utf-8")
+        print("compileSdk dos plugins forçado (groovy)")
