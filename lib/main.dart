@@ -1,6 +1,4 @@
 import 'dart:async';
-import 'dart:io';
-import 'dart:math' as math;
 import 'dart:ui' show FontFeature;
 
 import 'package:camera/camera.dart';
@@ -14,10 +12,11 @@ import 'package:shared_preferences/shared_preferences.dart';
 
 import 'gimbal.dart';
 import 'tracker.dart';
+import 'widgets.dart';
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
-  await SystemChrome.setPreferredOrientations([DeviceOrientation.portraitUp]);
+  await SystemChrome.setPreferredOrientations([DeviceOrientation.landscapeLeft]);
   SystemChrome.setEnabledSystemUIMode(SystemUiMode.immersiveSticky);
   runApp(const GimbalApp());
 }
@@ -31,18 +30,14 @@ class GimbalApp extends StatelessWidget {
       title: 'Gimbal',
       debugShowCheckedModeBanner: false,
       theme: ThemeData.dark(useMaterial3: true).copyWith(
-        colorScheme: const ColorScheme.dark(primary: Color(0xFFFFC94D)),
+        colorScheme: const ColorScheme.dark(primary: azulBm),
       ),
       home: const CameraScreen(),
     );
   }
 }
 
-enum CaptureMode { foto, video }
-
 enum TrackMode { off, vlog, esporte }
-
-const _amarelo = Color(0xFFFFC94D);
 
 class CameraScreen extends StatefulWidget {
   const CameraScreen({super.key});
@@ -51,8 +46,7 @@ class CameraScreen extends StatefulWidget {
   State<CameraScreen> createState() => _CameraScreenState();
 }
 
-class _CameraScreenState extends State<CameraScreen>
-    with WidgetsBindingObserver {
+class _CameraScreenState extends State<CameraScreen> with WidgetsBindingObserver {
   final gimbal = Gimbal();
   final tracker = Tracker();
   final detector = FaceDetector(
@@ -67,23 +61,25 @@ class _CameraScreenState extends State<CameraScreen>
   int camIdx = 0;
   CameraController? ctrl;
 
-  // modos e ajustes
-  CaptureMode mode = CaptureMode.video;
+  // ajustes
+  bool photoMode = false;
   TrackMode trackMode = TrackMode.off;
-  int timerSec = 0; // 0, 3 ou 10
+  int timerSec = 0;
   bool showGrid = true;
-  int resIdx = 1; // 0 = HD, 1 = Full HD, 2 = 4K
-  static const _presets = [
-    ResolutionPreset.high,
-    ResolutionPreset.veryHigh,
-    ResolutionPreset.ultraHigh
-  ];
-  static const _resNames = ['HD', 'Full HD', '4K'];
+  int resIdx = 1; // 0 HD, 1 Full HD, 2 4K
+  int fps = 30;
+  static const _presets = [ResolutionPreset.high, ResolutionPreset.veryHigh, ResolutionPreset.ultraHigh];
+  static const _resNames = ['HD', 'FHD', '4K'];
+  static const _bitrates = [16000000, 35000000, 80000000];
   bool invPan = false;
   bool invTilt = false;
 
-  // zoom
+  // exposição, foco e zoom
   double minZoom = 1, maxZoom = 1, zoom = 1;
+  double minEv = 0, maxEv = 0, ev = 0;
+  bool aeAfLocked = false;
+  Offset? focusPt;
+  Timer? focusHide;
 
   // estado
   bool busy = false;
@@ -91,10 +87,10 @@ class _CameraScreenState extends State<CameraScreen>
   bool capturing = false;
   int? countdown;
   DateTime? recStart;
-  Timer? recTimer;
-  Duration recElapsed = Duration.zero;
+  Timer? uiTimer;
   String? lastPath;
-  bool lastIsVideo = false;
+  List<double> hist = const [];
+  DateTime lastHist = DateTime.fromMillisecondsSinceEpoch(0);
 
   // tracking
   int? trackId;
@@ -107,6 +103,7 @@ class _CameraScreenState extends State<CameraScreen>
   int idleSends = 0;
 
   bool get tracking => trackMode != TrackMode.off;
+  bool get _isFront => cams.isNotEmpty && cams[camIdx].lensDirection == CameraLensDirection.front;
 
   @override
   void initState() {
@@ -134,6 +131,7 @@ class _CameraScreenState extends State<CameraScreen>
     invTilt = prefs.getBool('invTilt') ?? false;
     showGrid = prefs.getBool('grid') ?? true;
     resIdx = prefs.getInt('res') ?? 1;
+    fps = prefs.getInt('fps') ?? 30;
 
     cams = await availableCameras();
     final back = cams.indexWhere((c) => c.lensDirection == CameraLensDirection.back);
@@ -149,7 +147,8 @@ class _CameraScreenState extends State<CameraScreen>
     WidgetsBinding.instance.removeObserver(this);
     HardwareKeyboard.instance.removeHandler(_onKey);
     tick?.cancel();
-    recTimer?.cancel();
+    uiTimer?.cancel();
+    focusHide?.cancel();
     ctrl?.dispose();
     detector.close();
     super.dispose();
@@ -172,16 +171,29 @@ class _CameraScreenState extends State<CameraScreen>
   /// Botão de gravar do gimbal (ele age como tecla de volume).
   bool _onKey(KeyEvent e) {
     final k = e.logicalKey;
-    final isShutterKey = k == LogicalKeyboardKey.audioVolumeUp ||
+    final shutterKey = k == LogicalKeyboardKey.audioVolumeUp ||
         k == LogicalKeyboardKey.audioVolumeDown ||
         k == LogicalKeyboardKey.camera ||
         k == LogicalKeyboardKey.mediaPlayPause;
-    if (!isShutterKey) return false;
+    if (!shutterKey) return false;
     if (e is KeyDownEvent) _shutter();
     return true;
   }
 
   // ---------------- Câmera ----------------
+
+  Future<CameraController> _makeController(bool withFps) async {
+    final c = CameraController(
+      cams[camIdx],
+      _presets[resIdx],
+      enableAudio: true,
+      fps: withFps ? fps : null,
+      videoBitrate: _bitrates[resIdx],
+      imageFormatGroup: ImageFormatGroup.nv21,
+    );
+    await c.initialize();
+    return c;
+  }
 
   Future<void> _startCamera() async {
     final old = ctrl;
@@ -189,21 +201,28 @@ class _CameraScreenState extends State<CameraScreen>
     if (mounted) setState(() {});
     await old?.dispose();
 
-    final c = CameraController(
-      cams[camIdx],
-      _presets[resIdx],
-      enableAudio: true,
-      imageFormatGroup: ImageFormatGroup.nv21,
-    );
+    CameraController c;
     try {
-      await c.initialize();
+      c = await _makeController(true);
+    } catch (_) {
+      // esse FPS não é aceito nessa resolução: volta pro automático
+      c = await _makeController(false);
+      _toast('$fps fps não suportado em ${_resNames[resIdx]}; usando o padrão');
+    }
+    try {
+      await c.lockCaptureOrientation(DeviceOrientation.landscapeLeft);
       minZoom = await c.getMinZoomLevel();
       maxZoom = await c.getMaxZoomLevel();
       zoom = 1.0.clamp(minZoom, maxZoom).toDouble();
       await c.setZoomLevel(zoom);
+      minEv = await c.getMinExposureOffset();
+      maxEv = await c.getMaxExposureOffset();
+      ev = 0;
+      aeAfLocked = false;
       await c.startImageStream(_onImage);
       ctrl = c;
     } catch (e) {
+      ctrl = c;
       _toast('Erro na câmera: $e');
     }
     if (mounted) setState(() {});
@@ -220,41 +239,151 @@ class _CameraScreenState extends State<CameraScreen>
     await _startCamera();
   }
 
-  Future<void> _cycleResolution() async {
+  Future<void> _savePrefs() async {
+    final p = await SharedPreferences.getInstance();
+    await p.setBool('invPan', invPan);
+    await p.setBool('invTilt', invTilt);
+    await p.setBool('grid', showGrid);
+    await p.setInt('res', resIdx);
+    await p.setInt('fps', fps);
+  }
+
+  Future<void> _pickRes() async {
     if (recording) return;
-    HapticFeedback.selectionClick();
-    resIdx = (resIdx + 1) % _presets.length;
-    final prefs = await SharedPreferences.getInstance();
-    await prefs.setInt('res', resIdx);
+    final r = await pickOption<int>(context, 'Resolução', [0, 1, 2], (i) => _resNames[i], resIdx);
+    if (r == null || r == resIdx) return;
+    resIdx = r;
+    await _savePrefs();
     await _startCamera();
   }
 
-  Future<void> _setZoom(double z) async {
-    final c = ctrl;
-    if (c == null) return;
-    HapticFeedback.selectionClick();
-    zoom = z.clamp(minZoom, maxZoom).toDouble();
-    await c.setZoomLevel(zoom);
+  Future<void> _pickFps() async {
+    if (recording) return;
+    final r = await pickOption<int>(context, 'Quadros por segundo', [24, 25, 30, 60], (f) => '$f fps', fps);
+    if (r == null || r == fps) return;
+    fps = r;
+    await _savePrefs();
+    await _startCamera();
+  }
+
+  int _mm(double z) => (26 * z).round();
+
+  Future<void> _pickZoom() async {
+    final opts = <double>[if (minZoom <= 0.6) minZoom, 1, if (maxZoom >= 2) 2, if (maxZoom >= 4) 4];
+    final r = await pickOption<double>(
+        context, 'Lente', opts, (z) => '${_mm(z)}mm (${z < 1 ? '.5' : z.toStringAsFixed(0)}x)', zoom);
+    if (r == null) return;
+    zoom = r.clamp(minZoom, maxZoom).toDouble();
+    try {
+      await ctrl?.setZoomLevel(zoom);
+    } catch (_) {}
     setState(() {});
   }
 
-  bool get _isFront =>
-      cams.isNotEmpty && cams[camIdx].lensDirection == CameraLensDirection.front;
+  Future<void> _pickTimer() async {
+    final r = await pickOption<int>(context, 'Timer', [0, 3, 10], (s) => s == 0 ? 'Desligado' : '$s s', timerSec);
+    if (r != null) setState(() => timerSec = r);
+  }
+
+  void _evSheet() {
+    final top = maxEv > minEv ? maxEv : minEv + 1;
+    showModalBottomSheet(
+      context: context,
+      backgroundColor: painel,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setSheet) => SafeArea(
+          child: Padding(
+            padding: const EdgeInsets.fromLTRB(24, 16, 24, 24),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Text('Exposição  ${ev >= 0 ? '+' : ''}${ev.toStringAsFixed(1)} EV',
+                    style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w600)),
+                Slider(
+                  min: minEv,
+                  max: top,
+                  divisions: ((top - minEv) * 3).round().clamp(1, 60).toInt(),
+                  value: ev.clamp(minEv, top).toDouble(),
+                  onChanged: (v) async {
+                    setSheet(() => ev = v);
+                    setState(() {});
+                    try {
+                      await ctrl?.setExposureOffset(v);
+                    } catch (_) {}
+                  },
+                ),
+                TextButton(
+                  onPressed: () async {
+                    setSheet(() => ev = 0);
+                    setState(() {});
+                    try {
+                      await ctrl?.setExposureOffset(0);
+                    } catch (_) {}
+                  },
+                  child: const Text('Zerar'),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  Future<void> _toggleLock() async {
+    final c = ctrl;
+    if (c == null) return;
+    HapticFeedback.selectionClick();
+    aeAfLocked = !aeAfLocked;
+    try {
+      await c.setExposureMode(aeAfLocked ? ExposureMode.locked : ExposureMode.auto);
+      await c.setFocusMode(aeAfLocked ? FocusMode.locked : FocusMode.auto);
+    } catch (_) {}
+    if (!aeAfLocked) focusPt = null;
+    setState(() {});
+    _toast(aeAfLocked ? 'Foco e exposição travados' : 'Foco e exposição automáticos');
+  }
+
+  // ---------------- Imagem: histograma e rosto ----------------
 
   void _onImage(CameraImage img) {
+    final now = DateTime.now();
+    if (now.difference(lastHist).inMilliseconds > 250) {
+      lastHist = now;
+      _computeHist(img);
+    }
     if (busy || !tracking) return;
     busy = true;
     _detect(img).whenComplete(() => busy = false);
   }
 
+  void _computeHist(CameraImage img) {
+    final y = img.planes.first.bytes;
+    final n = (img.width * img.height).clamp(0, y.length).toInt();
+    const nb = 48;
+    final bins = List<double>.filled(nb, 0);
+    for (var i = 0; i < n; i += 61) {
+      bins[(y[i] * nb) >> 8] += 1;
+    }
+    var mx = 1.0;
+    for (final b in bins) {
+      if (b > mx) mx = b;
+    }
+    if (mounted) setState(() => hist = [for (final b in bins) b / mx]);
+  }
+
+  InputImageRotation _rotation() {
+    final s = cams[camIdx].sensorOrientation;
+    // aparelho travado em paisagem (girado 90°)
+    final deg = _isFront ? (s + 90) % 360 : (s - 90 + 360) % 360;
+    return InputImageRotationValue.fromRawValue(deg) ?? InputImageRotation.rotation0deg;
+  }
+
   Future<void> _detect(CameraImage img) async {
-    final cam = cams[camIdx];
-    final rot = InputImageRotationValue.fromRawValue(cam.sensorOrientation) ??
-        InputImageRotation.rotation0deg;
+    final rot = _rotation();
     final fmt = InputImageFormatValue.fromRawValue(img.format.raw);
     if (fmt == null || img.planes.length != 1) return;
     final plane = img.planes.first;
-
     final input = InputImage.fromBytes(
       bytes: plane.bytes,
       metadata: InputImageMetadata(
@@ -266,8 +395,7 @@ class _CameraScreenState extends State<CameraScreen>
     );
 
     final faces = await detector.processImage(input);
-    final sideways = rot == InputImageRotation.rotation90deg ||
-        rot == InputImageRotation.rotation270deg;
+    final sideways = rot == InputImageRotation.rotation90deg || rot == InputImageRotation.rotation270deg;
     final upright = sideways
         ? Size(img.height.toDouble(), img.width.toDouble())
         : Size(img.width.toDouble(), img.height.toDouble());
@@ -279,8 +407,6 @@ class _CameraScreenState extends State<CameraScreen>
       setState(() => faceBox = null);
       return;
     }
-
-    // Mantém a pessoa escolhida; se ela sumir, pega o maior rosto.
     faces.sort((a, b) => (b.boundingBox.width * b.boundingBox.height)
         .compareTo(a.boundingBox.width * a.boundingBox.height));
     var f = faces.first;
@@ -289,37 +415,39 @@ class _CameraScreenState extends State<CameraScreen>
       if (same.isNotEmpty) f = same.first;
     }
     trackId = f.trackingId;
-
     final b = f.boundingBox;
-    final nx = (b.center.dx / upright.width) * 2 - 1;
-    final ny = (b.center.dy / upright.height) * 2 - 1;
-    tracker.onFace(nx, ny);
-
+    tracker.onFace((b.center.dx / upright.width) * 2 - 1, (b.center.dy / upright.height) * 2 - 1);
     setState(() => faceBox = b);
   }
 
-  /// Tocar num rosto da tela escolhe quem seguir.
-  void _onPreviewTap(TapUpDetails d, Size previewSize) {
+  /// Toque na tela: com o seguir ligado escolhe o rosto; senão, foca e mede a luz ali.
+  Future<void> _onPreviewTap(TapUpDetails d, Size size) async {
     final s = imgSize;
-    if (s == null || lastFaces.isEmpty) return;
-    var x = d.localPosition.dx;
-    if (_isFront) x = previewSize.width - x;
-    final p = Offset(x * s.width / previewSize.width,
-        d.localPosition.dy * s.height / previewSize.height);
-    for (final f in lastFaces) {
-      if (f.boundingBox.inflate(40).contains(p)) {
-        HapticFeedback.mediumImpact();
-        setState(() {
-          trackId = f.trackingId;
-          if (trackMode == TrackMode.off) {
-            trackMode = TrackMode.vlog;
-            tracker.profile = vlogProfile;
-          }
-        });
-        _toast('Seguindo esta pessoa');
-        return;
+    if (tracking && s != null && lastFaces.isNotEmpty) {
+      var x = d.localPosition.dx;
+      if (_isFront) x = size.width - x;
+      final p = Offset(x * s.width / size.width, d.localPosition.dy * s.height / size.height);
+      for (final f in lastFaces) {
+        if (f.boundingBox.inflate(40).contains(p)) {
+          HapticFeedback.mediumImpact();
+          setState(() => trackId = f.trackingId);
+          _toast('Seguindo esta pessoa');
+          return;
+        }
       }
     }
+    final c = ctrl;
+    if (c == null) return;
+    final pt = Offset(d.localPosition.dx / size.width, d.localPosition.dy / size.height);
+    setState(() => focusPt = pt);
+    focusHide?.cancel();
+    focusHide = Timer(const Duration(seconds: 2), () {
+      if (mounted && !aeAfLocked) setState(() => focusPt = null);
+    });
+    try {
+      await c.setFocusPoint(pt);
+      await c.setExposurePoint(pt);
+    } catch (_) {}
   }
 
   // ---------------- Envio pro gimbal ----------------
@@ -335,14 +463,14 @@ class _CameraScreenState extends State<CameraScreen>
       tracker.step(dt);
       px = tracker.vx;
       py = tracker.vy;
-      if (_isFront) px = -px; // a câmera frontal olha pro outro lado
+      if (_isFront) px = -px;
     }
     if (invPan) px = -px;
     if (invTilt) py = -py;
 
     final neutral = px.abs() < 0.01 && py.abs() < 0.01;
     if (neutral) {
-      if (idleSends >= 3) return; // "parado" 3 vezes, como o app original
+      if (idleSends >= 3) return;
       idleSends++;
     } else {
       idleSends = 0;
@@ -379,7 +507,7 @@ class _CameraScreenState extends State<CameraScreen>
       }
       if (mounted) setState(() => countdown = null);
     }
-    if (mode == CaptureMode.foto) {
+    if (photoMode) {
       await _takePhoto();
     } else {
       await _startRecording();
@@ -399,10 +527,8 @@ class _CameraScreenState extends State<CameraScreen>
       await _ensureGallery();
       final f = await c.takePicture();
       await Gal.putImage(f.path, album: 'Gimbal');
-      setState(() {
-        lastPath = f.path;
-        lastIsVideo = false;
-      });
+      lastPath = f.path;
+      _toast('Foto salva');
     } catch (e) {
       _toast('Erro na foto: $e');
     } finally {
@@ -420,11 +546,8 @@ class _CameraScreenState extends State<CameraScreen>
       await c.startVideoRecording(onAvailable: _onImage);
       HapticFeedback.heavyImpact();
       recStart = DateTime.now();
-      recElapsed = Duration.zero;
-      recTimer = Timer.periodic(const Duration(milliseconds: 500), (_) {
-        if (recStart != null && mounted) {
-          setState(() => recElapsed = DateTime.now().difference(recStart!));
-        }
+      uiTimer = Timer.periodic(const Duration(milliseconds: 40), (_) {
+        if (mounted) setState(() {});
       });
       setState(() => recording = true);
     } catch (e) {
@@ -440,15 +563,12 @@ class _CameraScreenState extends State<CameraScreen>
     capturing = true;
     try {
       final file = await c.stopVideoRecording();
-      recTimer?.cancel();
+      uiTimer?.cancel();
       recStart = null;
       HapticFeedback.heavyImpact();
       setState(() => recording = false);
       await Gal.putVideo(file.path, album: 'Gimbal');
-      setState(() {
-        lastPath = file.path;
-        lastIsVideo = true;
-      });
+      lastPath = file.path;
       _toast('Vídeo salvo na Galeria (álbum Gimbal)');
       await c.startImageStream(_onImage);
     } catch (e) {
@@ -458,16 +578,24 @@ class _CameraScreenState extends State<CameraScreen>
     }
   }
 
-  Future<void> _openLast() async {
+  Future<void> _openMedia() async {
     final p = lastPath;
     if (p == null) {
-      _toast('Nada capturado ainda. Os arquivos ficam no álbum Gimbal da Galeria.');
+      _toast('Seus vídeos e fotos ficam no álbum Gimbal da Galeria');
       return;
     }
     await OpenFilex.open(p);
   }
 
-  // ---------------- Interface ----------------
+  String _timecode() {
+    final st = recStart;
+    if (st == null) return '00:00:00:00';
+    final ms = DateTime.now().difference(st).inMilliseconds;
+    final h = ms ~/ 3600000, m = (ms ~/ 60000) % 60, s = (ms ~/ 1000) % 60;
+    final f = ((ms % 1000) * fps) ~/ 1000;
+    String two(int v) => v.toString().padLeft(2, '0');
+    return '${two(h)}:${two(m)}:${two(s)}:${two(f)}';
+  }
 
   void _toast(String m) {
     if (!mounted) return;
@@ -476,246 +604,305 @@ class _CameraScreenState extends State<CameraScreen>
       content: Text(m),
       duration: const Duration(seconds: 2),
       behavior: SnackBarBehavior.floating,
-      margin: const EdgeInsets.fromLTRB(16, 0, 16, 220),
+      width: 360,
     ));
-  }
-
-  Future<void> _savePrefs() async {
-    final prefs = await SharedPreferences.getInstance();
-    await prefs.setBool('invPan', invPan);
-    await prefs.setBool('invTilt', invTilt);
-    await prefs.setBool('grid', showGrid);
-  }
-
-  String _fmt(Duration d) {
-    final m = d.inMinutes.toString().padLeft(2, '0');
-    final s = (d.inSeconds % 60).toString().padLeft(2, '0');
-    return d.inHours > 0 ? '${d.inHours}:$m:$s' : '$m:$s';
   }
 
   void _openSettings() {
     showModalBottomSheet(
       context: context,
-      showDragHandle: true,
+      backgroundColor: painel,
+      isScrollControlled: true,
       builder: (ctx) => StatefulBuilder(
         builder: (ctx, setSheet) => SafeArea(
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              ListTile(
-                leading: Icon(
-                  gimbal.connected ? Icons.bluetooth_connected : Icons.bluetooth_disabled,
-                  color: gimbal.connected ? Colors.greenAccent : null,
+          child: SingleChildScrollView(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                ListTile(
+                  leading: Icon(
+                    gimbal.connected ? Icons.bluetooth_connected : Icons.bluetooth_disabled,
+                    color: gimbal.connected ? Colors.greenAccent : null,
+                  ),
+                  title: Text(gimbal.connected ? gimbal.name : 'Gimbal'),
+                  subtitle: Text(gimbal.status),
                 ),
-                title: Text(gimbal.connected ? gimbal.name : 'Gimbal'),
-                subtitle: Text(gimbal.status),
-              ),
-              SwitchListTile(
-                title: const Text('Grade de enquadramento'),
-                value: showGrid,
-                onChanged: (v) {
-                  setSheet(() => showGrid = v);
-                  setState(() {});
-                  _savePrefs();
-                },
-              ),
-              SwitchListTile(
-                title: const Text('Inverter giro (esquerda/direita)'),
-                value: invPan,
-                onChanged: (v) {
-                  setSheet(() => invPan = v);
-                  setState(() {});
-                  _savePrefs();
-                },
-              ),
-              SwitchListTile(
-                title: const Text('Inverter inclinação (cima/baixo)'),
-                value: invTilt,
-                onChanged: (v) {
-                  setSheet(() => invTilt = v);
-                  setState(() {});
-                  _savePrefs();
-                },
-              ),
-              ListTile(
-                leading: const Icon(Icons.bluetooth_searching),
-                title: const Text('Conectar de novo'),
-                onTap: () {
-                  Navigator.pop(ctx);
-                  gimbal.autoConnect();
-                },
-              ),
-              ListTile(
-                leading: const Icon(Icons.link_off),
-                title: const Text('Esquecer este gimbal'),
-                onTap: () {
-                  Navigator.pop(ctx);
-                  gimbal.forget();
-                },
-              ),
-            ],
+                SwitchListTile(
+                  title: const Text('Modo foto (em vez de vídeo)'),
+                  value: photoMode,
+                  onChanged: (v) {
+                    setSheet(() => photoMode = v);
+                    setState(() {});
+                  },
+                ),
+                SwitchListTile(
+                  title: const Text('Inverter giro (esquerda/direita)'),
+                  value: invPan,
+                  onChanged: (v) {
+                    setSheet(() => invPan = v);
+                    setState(() {});
+                    _savePrefs();
+                  },
+                ),
+                SwitchListTile(
+                  title: const Text('Inverter inclinação (cima/baixo)'),
+                  value: invTilt,
+                  onChanged: (v) {
+                    setSheet(() => invTilt = v);
+                    setState(() {});
+                    _savePrefs();
+                  },
+                ),
+                ListTile(
+                  leading: const Icon(Icons.bluetooth_searching),
+                  title: const Text('Conectar de novo'),
+                  onTap: () {
+                    Navigator.pop(ctx);
+                    gimbal.autoConnect();
+                  },
+                ),
+                ListTile(
+                  leading: const Icon(Icons.link_off),
+                  title: const Text('Esquecer este gimbal'),
+                  onTap: () {
+                    Navigator.pop(ctx);
+                    gimbal.forget();
+                  },
+                ),
+              ],
+            ),
           ),
         ),
       ),
     );
   }
 
+  // ---------------- Tela ----------------
+
   @override
   Widget build(BuildContext context) {
     final c = ctrl;
+    final trackLabel = switch (trackMode) {
+      TrackMode.off => 'Desligado',
+      TrackMode.vlog => 'Vlog (suave)',
+      TrackMode.esporte => 'Esporte (rápido)',
+    };
 
     return Scaffold(
       backgroundColor: Colors.black,
-      body: Stack(
+      body: Row(
         children: [
-          // Prévia da câmera
-          Center(
-            child: (c == null || !c.value.isInitialized)
-                ? const CircularProgressIndicator(color: _amarelo)
-                : CameraPreview(
-                    c,
-                    child: LayoutBuilder(
-                      builder: (ctx, box) => GestureDetector(
-                        behavior: HitTestBehavior.opaque,
-                        onTapUp: (d) => _onPreviewTap(d, box.biggest),
-                        child: CustomPaint(
-                          size: box.biggest,
-                          painter: OverlayPainter(
-                            box: tracking ? faceBox : null,
-                            imageSize: imgSize,
-                            mirror: _isFront,
-                            grid: showGrid,
+          // -------- Área da imagem --------
+          Expanded(
+            child: Stack(
+              fit: StackFit.expand,
+              children: [
+                Center(
+                  child: (c == null || !c.value.isInitialized)
+                      ? const CircularProgressIndicator(color: azulBm)
+                      : CameraPreview(
+                          c,
+                          child: LayoutBuilder(
+                            builder: (ctx, box) => GestureDetector(
+                              behavior: HitTestBehavior.opaque,
+                              onTapUp: (d) => _onPreviewTap(d, box.biggest),
+                              child: CustomPaint(
+                                size: box.biggest,
+                                painter: OverlayPainter(
+                                  box: tracking ? faceBox : null,
+                                  imageSize: imgSize,
+                                  mirror: _isFront,
+                                  grid: showGrid,
+                                  focus: focusPt,
+                                  locked: aeAfLocked,
+                                ),
+                              ),
+                            ),
+                          ),
+                        ),
+                ),
+
+                // Topo: parâmetros + timecode
+                Positioned(
+                  left: 8,
+                  right: 8,
+                  top: 6,
+                  child: Row(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      TopStat(label: 'LENTE', value: '${_mm(zoom)}mm', onTap: _pickZoom),
+                      TopStat(label: 'FPS', value: '$fps', onTap: _pickFps),
+                      const TopStat(label: 'OBTUR.', value: 'AUTO', dim: true),
+                      TopStat(
+                          label: 'EXP',
+                          value: '${ev >= 0 ? '+' : ''}${ev.toStringAsFixed(1)}',
+                          onTap: _evSheet),
+                      Expanded(
+                        child: Center(
+                          child: FittedBox(
+                            fit: BoxFit.scaleDown,
+                            child: Text(
+                            _timecode(),
+                            style: TextStyle(
+                              fontSize: 36,
+                              fontWeight: FontWeight.w500,
+                              color: recording ? Colors.redAccent : Colors.white,
+                              fontFeatures: const [FontFeature.tabularFigures()],
+                              shadows: const [Shadow(blurRadius: 6, color: Colors.black87)],
+                            ),
+                          ),
                           ),
                         ),
                       ),
-                    ),
+                      const TopStat(label: 'ISO', value: 'AUTO', dim: true),
+                      const TopStat(label: 'WB', value: 'AUTO', dim: true),
+                      TopStat(
+                          label: 'TIMER',
+                          value: timerSec == 0 ? '—' : '${timerSec}s',
+                          onTap: _pickTimer),
+                      const SizedBox(width: 6),
+                      Padding(
+                        padding: const EdgeInsets.only(top: 4),
+                        child: ResBadge(res: _resNames[resIdx], onTap: _pickRes),
+                      ),
+                    ],
                   ),
+                ),
+
+                if (countdown != null)
+                  Center(
+                    child: Text('$countdown',
+                        style: const TextStyle(
+                            fontSize: 130,
+                            fontWeight: FontWeight.w300,
+                            shadows: [Shadow(blurRadius: 12, color: Colors.black54)])),
+                  ),
+
+                // Base: histograma, gimbal, seguir
+                Positioned(
+                  left: 10,
+                  right: 10,
+                  bottom: 10,
+                  child: Row(
+                    crossAxisAlignment: CrossAxisAlignment.end,
+                    children: [
+                      InfoCard(
+                        title: 'Histograma',
+                        child: SizedBox(
+                          height: 46,
+                          width: double.infinity,
+                          child: CustomPaint(painter: HistogramPainter(hist)),
+                        ),
+                      ),
+                      const Spacer(),
+                      InfoCard(
+                        title: 'Gimbal',
+                        width: 170,
+                        onTap: gimbal.connected ? null : gimbal.autoConnect,
+                        child: Row(
+                          children: [
+                            Icon(Icons.control_camera,
+                                color: gimbal.connected ? Colors.greenAccent : Colors.orangeAccent),
+                            const SizedBox(width: 8),
+                            Expanded(
+                              child: Text(
+                                gimbal.connected
+                                    ? (gimbal.yaw != null
+                                        ? 'Conectado  ${gimbal.yaw!.toStringAsFixed(0)}°'
+                                        : 'Conectado')
+                                    : 'Toque p/ conectar',
+                                style: const TextStyle(fontSize: 14, fontWeight: FontWeight.w600),
+                                overflow: TextOverflow.ellipsis,
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                      const Spacer(),
+                      InfoCard(
+                        title: 'Seguir pessoa',
+                        width: 170,
+                        onTap: _cycleTrack,
+                        child: Row(
+                          children: [
+                            Icon(
+                              trackMode == TrackMode.esporte
+                                  ? Icons.directions_run
+                                  : (tracking ? Icons.face_retouching_natural : Icons.person_off_outlined),
+                              color: tracking ? amarelo : Colors.white70,
+                            ),
+                            const SizedBox(width: 8),
+                            Expanded(
+                              child: Text(trackLabel,
+                                  style: TextStyle(
+                                      fontSize: 14,
+                                      fontWeight: FontWeight.w600,
+                                      color: tracking ? amarelo : Colors.white)),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ],
+            ),
           ),
 
-          // Contagem do timer
-          if (countdown != null)
-            Center(
-              child: Text(
-                '$countdown',
-                style: const TextStyle(
-                  fontSize: 140,
-                  fontWeight: FontWeight.w300,
-                  color: Colors.white,
-                  shadows: [Shadow(blurRadius: 12, color: Colors.black54)],
-                ),
-              ),
-            ),
-
-          // Barra de cima
-          SafeArea(
-            child: Padding(
-              padding: const EdgeInsets.fromLTRB(12, 8, 12, 0),
-              child: Row(
+          // -------- Coluna de controles --------
+          Container(
+            width: 96,
+            color: Colors.black,
+            child: SafeArea(
+              left: false,
+              child: Column(
+                mainAxisAlignment: MainAxisAlignment.spaceEvenly,
                 children: [
-                  _GimbalChip(gimbal: gimbal),
-                  const Spacer(),
-                  if (recording)
-                    Container(
-                      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
-                      decoration: BoxDecoration(
-                        color: Colors.red,
-                        borderRadius: BorderRadius.circular(6),
-                      ),
-                      child: Text(_fmt(recElapsed),
-                          style: const TextStyle(
-                              fontWeight: FontWeight.w600,
-                              fontFeatures: [FontFeature.tabularFigures()])),
-                    )
-                  else ...[
-                    _TopButton(
-                      icon: timerSec == 0 ? Icons.timer_off_outlined : Icons.timer_outlined,
-                      label: timerSec == 0 ? null : '${timerSec}s',
-                      onTap: () {
-                        HapticFeedback.selectionClick();
-                        setState(() => timerSec = timerSec == 0 ? 3 : (timerSec == 3 ? 10 : 0));
-                      },
-                    ),
-                    _TopButton(
-                      icon: Icons.hd_outlined,
-                      label: _resNames[resIdx],
-                      onTap: _cycleResolution,
-                    ),
-                    _TopButton(
-                      icon: Icons.settings_outlined,
-                      onTap: _openSettings,
-                    ),
-                  ],
+                  SideIcon(
+                    icon: Icons.crop_free,
+                    active: showGrid,
+                    onTap: () {
+                      setState(() => showGrid = !showGrid);
+                      _savePrefs();
+                    },
+                  ),
+                  SideIcon(
+                    icon: Icons.center_focus_weak,
+                    tag: aeAfLocked ? 'L' : 'A',
+                    active: aeAfLocked,
+                    onTap: _toggleLock,
+                  ),
+                  SideIcon(icon: Icons.exposure, active: ev != 0, onTap: _evSheet),
+                  RecButton(recording: recording, photo: photoMode, onTap: _shutter),
+                  SideIcon(
+                    icon: tracking ? Icons.person_pin_circle : Icons.person_search,
+                    tag: switch (trackMode) {
+                      TrackMode.off => null,
+                      TrackMode.vlog => 'V',
+                      TrackMode.esporte => 'E',
+                    },
+                    active: tracking,
+                    onTap: _cycleTrack,
+                  ),
+                  SideIcon(icon: Icons.flip_camera_android_outlined, onTap: _switchCamera),
                 ],
               ),
             ),
           ),
 
-          // Parte de baixo
-          Align(
-            alignment: Alignment.bottomCenter,
-            child: Container(
-              color: Colors.black54,
-              child: SafeArea(
-                top: false,
-                child: Padding(
-                  padding: const EdgeInsets.fromLTRB(16, 10, 16, 18),
-                  child: Column(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      _ZoomBar(
-                        min: minZoom,
-                        max: maxZoom,
-                        value: zoom,
-                        onSelect: _setZoom,
-                      ),
-                      const SizedBox(height: 10),
-                      if (!recording)
-                        Row(
-                          mainAxisAlignment: MainAxisAlignment.center,
-                          children: [
-                            _ModeTab(
-                              label: 'FOTO',
-                              selected: mode == CaptureMode.foto,
-                              onTap: () => setState(() => mode = CaptureMode.foto),
-                            ),
-                            const SizedBox(width: 24),
-                            _ModeTab(
-                              label: 'VÍDEO',
-                              selected: mode == CaptureMode.video,
-                              onTap: () => setState(() => mode = CaptureMode.video),
-                            ),
-                          ],
-                        ),
-                      const SizedBox(height: 14),
-                      Row(
-                        mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                        children: [
-                          _GalleryButton(
-                            path: lastPath,
-                            isVideo: lastIsVideo,
-                            onTap: _openLast,
-                          ),
-                          _ShutterButton(
-                            video: mode == CaptureMode.video,
-                            recording: recording,
-                            onTap: _shutter,
-                          ),
-                          Column(
-                            mainAxisSize: MainAxisSize.min,
-                            children: [
-                              _CircleIcon(
-                                icon: Icons.cameraswitch_outlined,
-                                onTap: _switchCamera,
-                              ),
-                            ],
-                          ),
-                        ],
-                      ),
-                      const SizedBox(height: 14),
-                      _TrackSelector(mode: trackMode, onTap: _cycleTrack),
-                    ],
-                  ),
-                ),
+          // -------- Navegação --------
+          Container(
+            width: 100,
+            color: painel,
+            child: SafeArea(
+              left: false,
+              child: Column(
+                mainAxisAlignment: MainAxisAlignment.spaceEvenly,
+                children: [
+                  NavItem(icon: Icons.videocam_outlined, label: 'Câmera', selected: true, onTap: () {}),
+                  NavItem(icon: Icons.video_library_outlined, label: 'Mídias', onTap: _openMedia),
+                  NavItem(icon: Icons.settings_outlined, label: 'Ajustes', onTap: _openSettings),
+                ],
               ),
             ),
           ),
@@ -723,326 +910,4 @@ class _CameraScreenState extends State<CameraScreen>
       ),
     );
   }
-}
-
-// ---------------- Componentes ----------------
-
-class _GimbalChip extends StatelessWidget {
-  final Gimbal gimbal;
-  const _GimbalChip({required this.gimbal});
-
-  @override
-  Widget build(BuildContext context) {
-    final ok = gimbal.connected;
-    return GestureDetector(
-      onTap: ok ? null : gimbal.autoConnect,
-      child: Container(
-        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
-        decoration: BoxDecoration(
-          color: Colors.black45,
-          borderRadius: BorderRadius.circular(16),
-        ),
-        child: Row(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            Container(
-              width: 8,
-              height: 8,
-              decoration: BoxDecoration(
-                shape: BoxShape.circle,
-                color: ok ? Colors.greenAccent : Colors.orangeAccent,
-              ),
-            ),
-            const SizedBox(width: 6),
-            Text(
-              ok ? 'Gimbal' : 'Sem gimbal',
-              style: const TextStyle(fontSize: 13),
-            ),
-          ],
-        ),
-      ),
-    );
-  }
-}
-
-class _TopButton extends StatelessWidget {
-  final IconData icon;
-  final String? label;
-  final VoidCallback onTap;
-  const _TopButton({required this.icon, this.label, required this.onTap});
-
-  @override
-  Widget build(BuildContext context) {
-    return InkWell(
-      borderRadius: BorderRadius.circular(16),
-      onTap: onTap,
-      child: Padding(
-        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
-        child: Row(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            Icon(icon, size: 22),
-            if (label != null) ...[
-              const SizedBox(width: 3),
-              Text(label!, style: const TextStyle(fontSize: 12)),
-            ],
-          ],
-        ),
-      ),
-    );
-  }
-}
-
-class _ModeTab extends StatelessWidget {
-  final String label;
-  final bool selected;
-  final VoidCallback onTap;
-  const _ModeTab({required this.label, required this.selected, required this.onTap});
-
-  @override
-  Widget build(BuildContext context) {
-    return GestureDetector(
-      onTap: () {
-        HapticFeedback.selectionClick();
-        onTap();
-      },
-      child: Text(
-        label,
-        style: TextStyle(
-          fontSize: 14,
-          letterSpacing: 1.2,
-          fontWeight: selected ? FontWeight.w700 : FontWeight.w400,
-          color: selected ? _amarelo : Colors.white70,
-        ),
-      ),
-    );
-  }
-}
-
-class _ShutterButton extends StatelessWidget {
-  final bool video;
-  final bool recording;
-  final VoidCallback onTap;
-  const _ShutterButton({required this.video, required this.recording, required this.onTap});
-
-  @override
-  Widget build(BuildContext context) {
-    return GestureDetector(
-      onTap: onTap,
-      child: Container(
-        width: 78,
-        height: 78,
-        decoration: BoxDecoration(
-          shape: BoxShape.circle,
-          border: Border.all(color: Colors.white, width: 4),
-        ),
-        child: Center(
-          child: AnimatedContainer(
-            duration: const Duration(milliseconds: 180),
-            width: recording ? 28 : 60,
-            height: recording ? 28 : 60,
-            decoration: BoxDecoration(
-              color: video ? Colors.red : Colors.white,
-              borderRadius: BorderRadius.circular(recording ? 6 : 30),
-            ),
-          ),
-        ),
-      ),
-    );
-  }
-}
-
-class _GalleryButton extends StatelessWidget {
-  final String? path;
-  final bool isVideo;
-  final VoidCallback onTap;
-  const _GalleryButton({required this.path, required this.isVideo, required this.onTap});
-
-  @override
-  Widget build(BuildContext context) {
-    Widget inner;
-    if (path != null && !isVideo) {
-      inner = Image.file(File(path!), fit: BoxFit.cover, width: 52, height: 52);
-    } else {
-      inner = Icon(
-        path != null ? Icons.play_circle_outline : Icons.photo_library_outlined,
-        color: Colors.white,
-      );
-    }
-    return GestureDetector(
-      onTap: onTap,
-      child: Container(
-        width: 52,
-        height: 52,
-        clipBehavior: Clip.antiAlias,
-        decoration: BoxDecoration(
-          color: Colors.white12,
-          borderRadius: BorderRadius.circular(12),
-          border: Border.all(color: Colors.white54, width: 1.5),
-        ),
-        child: Center(child: inner),
-      ),
-    );
-  }
-}
-
-class _CircleIcon extends StatelessWidget {
-  final IconData icon;
-  final VoidCallback onTap;
-  const _CircleIcon({required this.icon, required this.onTap});
-
-  @override
-  Widget build(BuildContext context) {
-    return GestureDetector(
-      onTap: onTap,
-      child: Container(
-        width: 52,
-        height: 52,
-        decoration: const BoxDecoration(shape: BoxShape.circle, color: Colors.white12),
-        child: Icon(icon, color: Colors.white),
-      ),
-    );
-  }
-}
-
-class _ZoomBar extends StatelessWidget {
-  final double min, max, value;
-  final ValueChanged<double> onSelect;
-  const _ZoomBar({required this.min, required this.max, required this.value, required this.onSelect});
-
-  @override
-  Widget build(BuildContext context) {
-    final levels = <double>[if (min <= 0.6) 0.5, 1, if (max >= 2) 2, if (max >= 4) 4];
-    if (levels.length < 2) return const SizedBox.shrink();
-    return Container(
-      padding: const EdgeInsets.all(3),
-      decoration: BoxDecoration(color: Colors.black38, borderRadius: BorderRadius.circular(20)),
-      child: Row(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          for (final l in levels)
-            GestureDetector(
-              onTap: () => onSelect(l == 0.5 ? min : l),
-              child: Container(
-                margin: const EdgeInsets.symmetric(horizontal: 2),
-                width: 36,
-                height: 36,
-                alignment: Alignment.center,
-                decoration: BoxDecoration(
-                  shape: BoxShape.circle,
-                  color: (value - (l == 0.5 ? min : l)).abs() < 0.05 ? Colors.white24 : Colors.transparent,
-                ),
-                child: Text(
-                  l == 0.5 ? '.5' : '${l.toStringAsFixed(0)}x',
-                  style: TextStyle(
-                    fontSize: 12,
-                    fontWeight: FontWeight.w600,
-                    color: (value - (l == 0.5 ? min : l)).abs() < 0.05 ? _amarelo : Colors.white,
-                  ),
-                ),
-              ),
-            ),
-        ],
-      ),
-    );
-  }
-}
-
-class _TrackSelector extends StatelessWidget {
-  final TrackMode mode;
-  final VoidCallback onTap;
-  const _TrackSelector({required this.mode, required this.onTap});
-
-  @override
-  Widget build(BuildContext context) {
-    final on = mode != TrackMode.off;
-    final label = switch (mode) {
-      TrackMode.off => 'Seguir: desligado',
-      TrackMode.vlog => 'Seguir: Vlog (suave)',
-      TrackMode.esporte => 'Seguir: Esporte (rápido)',
-    };
-    return GestureDetector(
-      onTap: onTap,
-      child: AnimatedContainer(
-        duration: const Duration(milliseconds: 200),
-        padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
-        decoration: BoxDecoration(
-          color: on ? _amarelo : Colors.white12,
-          borderRadius: BorderRadius.circular(20),
-        ),
-        child: Row(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            Icon(
-              mode == TrackMode.esporte
-                  ? Icons.directions_run
-                  : (on ? Icons.face_retouching_natural : Icons.person_off_outlined),
-              size: 18,
-              color: on ? Colors.black : Colors.white,
-            ),
-            const SizedBox(width: 6),
-            Text(label,
-                style: TextStyle(
-                    fontSize: 13,
-                    fontWeight: FontWeight.w600,
-                    color: on ? Colors.black : Colors.white)),
-          ],
-        ),
-      ),
-    );
-  }
-}
-
-/// Desenha a grade de terços e o quadro em volta da pessoa seguida.
-class OverlayPainter extends CustomPainter {
-  final Rect? box;
-  final Size? imageSize;
-  final bool mirror;
-  final bool grid;
-
-  OverlayPainter({required this.box, required this.imageSize, required this.mirror, required this.grid});
-
-  @override
-  void paint(Canvas canvas, Size size) {
-    if (grid) {
-      final g = Paint()
-        ..color = Colors.white38
-        ..strokeWidth = 0.8;
-      for (var i = 1; i < 3; i++) {
-        final x = size.width * i / 3, y = size.height * i / 3;
-        canvas.drawLine(Offset(x, 0), Offset(x, size.height), g);
-        canvas.drawLine(Offset(0, y), Offset(size.width, y), g);
-      }
-    }
-
-    final b = box, s = imageSize;
-    if (b == null || s == null) return;
-    final sx = size.width / s.width, sy = size.height / s.height;
-    var left = b.left * sx, right = b.right * sx;
-    if (mirror) {
-      final l = size.width - right, r = size.width - left;
-      left = l;
-      right = r;
-    }
-    final rect = Rect.fromLTRB(left, b.top * sy, right, b.bottom * sy);
-    final p = Paint()
-      ..color = _amarelo
-      ..style = PaintingStyle.stroke
-      ..strokeWidth = 2.5;
-    // cantos em vez de quadrado inteiro
-    final c = math.min(rect.width, rect.height) * 0.25;
-    void corner(Offset o, double dx, double dy) {
-      canvas.drawLine(o, o + Offset(dx, 0), p);
-      canvas.drawLine(o, o + Offset(0, dy), p);
-    }
-
-    corner(rect.topLeft, c, c);
-    corner(rect.topRight, -c, c);
-    corner(rect.bottomLeft, c, -c);
-    corner(rect.bottomRight, -c, -c);
-  }
-
-  @override
-  bool shouldRepaint(covariant OverlayPainter old) =>
-      old.box != box || old.imageSize != imageSize || old.mirror != mirror || old.grid != grid;
 }
