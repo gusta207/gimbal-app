@@ -6,6 +6,101 @@ const amarelo = Color(0xFFFFC94D);
 const azulBm = Color(0xFF4DA3FF);
 const painel = Color(0xFF14181F);
 
+/// O que o rastreio de IA segue.
+enum TrackTarget { off, rosto, corpo, objeto, grupo }
+
+String trackTargetName(TrackTarget t) => switch (t) {
+      TrackTarget.off => 'Desligado',
+      TrackTarget.rosto => 'Rosto',
+      TrackTarget.corpo => 'Corpo',
+      TrackTarget.objeto => 'Objeto',
+      TrackTarget.grupo => 'Grupo',
+    };
+
+IconData trackTargetIcon(TrackTarget t) => switch (t) {
+      TrackTarget.off => Icons.block,
+      TrackTarget.rosto => Icons.face,
+      TrackTarget.corpo => Icons.directions_run,
+      TrackTarget.objeto => Icons.view_in_ar,
+      TrackTarget.grupo => Icons.groups,
+    };
+
+/// Folha "Rastreio de IA": escolhe o alvo e o estilo do movimento.
+class TrackSheet extends StatefulWidget {
+  final TrackTarget target;
+  final bool fast;
+  final void Function(TrackTarget target, bool fast) onChanged;
+  const TrackSheet({super.key, required this.target, required this.fast, required this.onChanged});
+
+  @override
+  State<TrackSheet> createState() => _TrackSheetState();
+}
+
+class _TrackSheetState extends State<TrackSheet> {
+  late TrackTarget target = widget.target;
+  late bool fast = widget.fast;
+
+  @override
+  Widget build(BuildContext context) {
+    return SafeArea(
+      child: Padding(
+        padding: const EdgeInsets.fromLTRB(16, 14, 16, 18),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            const Text('Rastreio de IA',
+                style: TextStyle(fontSize: 17, color: Colors.white70)),
+            const SizedBox(height: 14),
+            Row(
+              mainAxisAlignment: MainAxisAlignment.spaceEvenly,
+              children: [
+                for (final t in TrackTarget.values)
+                  GestureDetector(
+                    onTap: () {
+                      setState(() => target = t);
+                      widget.onChanged(target, fast);
+                    },
+                    child: Column(
+                      children: [
+                        Container(
+                          width: 58,
+                          height: 58,
+                          decoration: BoxDecoration(
+                            borderRadius: BorderRadius.circular(12),
+                            border: Border.all(
+                                color: t == target ? azulBm : Colors.white24, width: 2),
+                          ),
+                          child: Icon(trackTargetIcon(t),
+                              size: 32, color: t == target ? azulBm : Colors.white),
+                        ),
+                        const SizedBox(height: 6),
+                        Text(trackTargetName(t),
+                            style: TextStyle(
+                                fontSize: 12, color: t == target ? azulBm : Colors.white70)),
+                      ],
+                    ),
+                  ),
+              ],
+            ),
+            const SizedBox(height: 16),
+            SegmentedButton<bool>(
+              segments: const [
+                ButtonSegment(value: false, label: Text('Suave (vlog)'), icon: Icon(Icons.waves)),
+                ButtonSegment(value: true, label: Text('Rápido (esporte)'), icon: Icon(Icons.bolt)),
+              ],
+              selected: {fast},
+              onSelectionChanged: (s) {
+                setState(() => fast = s.first);
+                widget.onChanged(target, fast);
+              },
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
 /// Item do topo no estilo Blackmagic: rótulo pequeno em cima, valor grande embaixo.
 class TopStat extends StatelessWidget {
   final String label;
@@ -245,6 +340,7 @@ class HistogramPainter extends CustomPainter {
 /// Grade de terços, quadro da pessoa seguida e quadrado de foco.
 class OverlayPainter extends CustomPainter {
   final Rect? box;
+  final List<Rect> others;
   final Size? imageSize;
   final bool mirror;
   final bool grid;
@@ -253,6 +349,7 @@ class OverlayPainter extends CustomPainter {
 
   OverlayPainter({
     required this.box,
+    this.others = const [],
     required this.imageSize,
     required this.mirror,
     required this.grid,
@@ -286,15 +383,27 @@ class OverlayPainter extends CustomPainter {
     }
 
     final b = box, s = imageSize;
-    if (b == null || s == null) return;
+    if (s == null) return;
     final sx = size.width / s.width, sy = size.height / s.height;
-    var left = b.left * sx, right = b.right * sx;
-    if (mirror) {
-      final l = size.width - right, r = size.width - left;
-      left = l;
-      right = r;
+    Rect toScreen(Rect r) {
+      var left = r.left * sx, right = r.right * sx;
+      if (mirror) {
+        final l = size.width - right, rr = size.width - left;
+        left = l;
+        right = rr;
+      }
+      return Rect.fromLTRB(left, r.top * sy, right, r.bottom * sy);
     }
-    final rect = Rect.fromLTRB(left, b.top * sy, right, b.bottom * sy);
+
+    final thin = Paint()
+      ..color = Colors.white54
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = 1;
+    for (final o in others) {
+      canvas.drawRect(toScreen(o), thin);
+    }
+    if (b == null) return;
+    final rect = toScreen(b);
     final p = Paint()
       ..color = amarelo
       ..style = PaintingStyle.stroke
