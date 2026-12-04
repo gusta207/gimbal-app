@@ -1,7 +1,7 @@
 name: gimbal_app
 description: App próprio para o gimbal M01 (tracking, joystick e gravação).
 publish_to: 'none'
-version: 0.2.0+2
+version: 0.4.0+4
 
 environment:
   sdk: '>=3.4.0 <4.0.0'
@@ -16,6 +16,8 @@ dependencies:
   shared_preferences: ^2.3.0
   gal: ^2.3.0
   open_filex: ^4.5.0
+  google_mlkit_pose_detection: any
+  google_mlkit_object_detection: any
 
 flutter:
   uses-material-design: true
