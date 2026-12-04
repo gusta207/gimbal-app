@@ -1,11 +1,14 @@
 import 'dart:async';
+import 'dart:io';
 import 'dart:math' as math;
+import 'dart:ui' show FontFeature;
 
 import 'package:camera/camera.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:gal/gal.dart';
 import 'package:google_mlkit_face_detection/google_mlkit_face_detection.dart';
+import 'package:open_filex/open_filex.dart';
 import 'package:permission_handler/permission_handler.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
@@ -15,6 +18,7 @@ import 'tracker.dart';
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
   await SystemChrome.setPreferredOrientations([DeviceOrientation.portraitUp]);
+  SystemChrome.setEnabledSystemUIMode(SystemUiMode.immersiveSticky);
   runApp(const GimbalApp());
 }
 
@@ -26,11 +30,19 @@ class GimbalApp extends StatelessWidget {
     return MaterialApp(
       title: 'Gimbal',
       debugShowCheckedModeBanner: false,
-      theme: ThemeData.dark(useMaterial3: true),
+      theme: ThemeData.dark(useMaterial3: true).copyWith(
+        colorScheme: const ColorScheme.dark(primary: Color(0xFFFFC94D)),
+      ),
       home: const CameraScreen(),
     );
   }
 }
+
+enum CaptureMode { foto, video }
+
+enum TrackMode { off, vlog, esporte }
+
+const _amarelo = Color(0xFFFFC94D);
 
 class CameraScreen extends StatefulWidget {
   const CameraScreen({super.key});
@@ -55,27 +67,53 @@ class _CameraScreenState extends State<CameraScreen>
   int camIdx = 0;
   CameraController? ctrl;
 
-  bool busy = false;
-  bool tracking = false;
-  bool recording = false;
+  // modos e ajustes
+  CaptureMode mode = CaptureMode.video;
+  TrackMode trackMode = TrackMode.off;
+  int timerSec = 0; // 0, 3 ou 10
+  bool showGrid = true;
+  int resIdx = 1; // 0 = HD, 1 = Full HD, 2 = 4K
+  static const _presets = [
+    ResolutionPreset.high,
+    ResolutionPreset.veryHigh,
+    ResolutionPreset.ultraHigh
+  ];
+  static const _resNames = ['HD', 'Full HD', '4K'];
   bool invPan = false;
   bool invTilt = false;
+
+  // zoom
+  double minZoom = 1, maxZoom = 1, zoom = 1;
+
+  // estado
+  bool busy = false;
+  bool recording = false;
+  bool capturing = false;
+  int? countdown;
+  DateTime? recStart;
+  Timer? recTimer;
+  Duration recElapsed = Duration.zero;
+  String? lastPath;
+  bool lastIsVideo = false;
+
+  // tracking
   int? trackId;
   Rect? faceBox;
+  List<Face> lastFaces = [];
   Size? imgSize;
-
-  Offset joy = Offset.zero;
-  bool joyActive = false;
 
   Timer? tick;
   DateTime lastTick = DateTime.now();
   int idleSends = 0;
+
+  bool get tracking => trackMode != TrackMode.off;
 
   @override
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
     gimbal.addListener(_refresh);
+    HardwareKeyboard.instance.addHandler(_onKey);
     _init();
   }
 
@@ -94,6 +132,8 @@ class _CameraScreenState extends State<CameraScreen>
     final prefs = await SharedPreferences.getInstance();
     invPan = prefs.getBool('invPan') ?? false;
     invTilt = prefs.getBool('invTilt') ?? false;
+    showGrid = prefs.getBool('grid') ?? true;
+    resIdx = prefs.getInt('res') ?? 1;
 
     cams = await availableCameras();
     final back = cams.indexWhere((c) => c.lensDirection == CameraLensDirection.back);
@@ -107,7 +147,9 @@ class _CameraScreenState extends State<CameraScreen>
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
+    HardwareKeyboard.instance.removeHandler(_onKey);
     tick?.cancel();
+    recTimer?.cancel();
     ctrl?.dispose();
     detector.close();
     super.dispose();
@@ -127,6 +169,18 @@ class _CameraScreenState extends State<CameraScreen>
     }
   }
 
+  /// Botão de gravar do gimbal (ele age como tecla de volume).
+  bool _onKey(KeyEvent e) {
+    final k = e.logicalKey;
+    final isShutterKey = k == LogicalKeyboardKey.audioVolumeUp ||
+        k == LogicalKeyboardKey.audioVolumeDown ||
+        k == LogicalKeyboardKey.camera ||
+        k == LogicalKeyboardKey.mediaPlayPause;
+    if (!isShutterKey) return false;
+    if (e is KeyDownEvent) _shutter();
+    return true;
+  }
+
   // ---------------- Câmera ----------------
 
   Future<void> _startCamera() async {
@@ -137,12 +191,16 @@ class _CameraScreenState extends State<CameraScreen>
 
     final c = CameraController(
       cams[camIdx],
-      ResolutionPreset.veryHigh,
+      _presets[resIdx],
       enableAudio: true,
       imageFormatGroup: ImageFormatGroup.nv21,
     );
     try {
       await c.initialize();
+      minZoom = await c.getMinZoomLevel();
+      maxZoom = await c.getMaxZoomLevel();
+      zoom = 1.0.clamp(minZoom, maxZoom).toDouble();
+      await c.setZoomLevel(zoom);
       await c.startImageStream(_onImage);
       ctrl = c;
     } catch (e) {
@@ -153,11 +211,31 @@ class _CameraScreenState extends State<CameraScreen>
 
   Future<void> _switchCamera() async {
     if (recording || cams.length < 2) return;
+    HapticFeedback.selectionClick();
     camIdx = (camIdx + 1) % cams.length;
     faceBox = null;
     trackId = null;
+    lastFaces = [];
     tracker.reset();
     await _startCamera();
+  }
+
+  Future<void> _cycleResolution() async {
+    if (recording) return;
+    HapticFeedback.selectionClick();
+    resIdx = (resIdx + 1) % _presets.length;
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setInt('res', resIdx);
+    await _startCamera();
+  }
+
+  Future<void> _setZoom(double z) async {
+    final c = ctrl;
+    if (c == null) return;
+    HapticFeedback.selectionClick();
+    zoom = z.clamp(minZoom, maxZoom).toDouble();
+    await c.setZoomLevel(zoom);
+    setState(() {});
   }
 
   bool get _isFront =>
@@ -195,12 +273,14 @@ class _CameraScreenState extends State<CameraScreen>
         : Size(img.width.toDouble(), img.height.toDouble());
 
     if (!mounted) return;
+    lastFaces = faces;
+    imgSize = upright;
     if (faces.isEmpty) {
       setState(() => faceBox = null);
       return;
     }
 
-    // Mantém a mesma pessoa; se ela sumir, pega o maior rosto.
+    // Mantém a pessoa escolhida; se ela sumir, pega o maior rosto.
     faces.sort((a, b) => (b.boundingBox.width * b.boundingBox.height)
         .compareTo(a.boundingBox.width * a.boundingBox.height));
     var f = faces.first;
@@ -215,10 +295,31 @@ class _CameraScreenState extends State<CameraScreen>
     final ny = (b.center.dy / upright.height) * 2 - 1;
     tracker.onFace(nx, ny);
 
-    setState(() {
-      faceBox = b;
-      imgSize = upright;
-    });
+    setState(() => faceBox = b);
+  }
+
+  /// Tocar num rosto da tela escolhe quem seguir.
+  void _onPreviewTap(TapUpDetails d, Size previewSize) {
+    final s = imgSize;
+    if (s == null || lastFaces.isEmpty) return;
+    var x = d.localPosition.dx;
+    if (_isFront) x = previewSize.width - x;
+    final p = Offset(x * s.width / previewSize.width,
+        d.localPosition.dy * s.height / previewSize.height);
+    for (final f in lastFaces) {
+      if (f.boundingBox.inflate(40).contains(p)) {
+        HapticFeedback.mediumImpact();
+        setState(() {
+          trackId = f.trackingId;
+          if (trackMode == TrackMode.off) {
+            trackMode = TrackMode.vlog;
+            tracker.profile = vlogProfile;
+          }
+        });
+        _toast('Seguindo esta pessoa');
+        return;
+      }
+    }
   }
 
   // ---------------- Envio pro gimbal ----------------
@@ -230,11 +331,7 @@ class _CameraScreenState extends State<CameraScreen>
     if (!gimbal.connected) return;
 
     var px = 0.0, py = 0.0;
-    if (joyActive) {
-      px = joy.dx;
-      py = joy.dy;
-      tracker.reset();
-    } else if (tracking) {
+    if (tracking) {
       tracker.step(dt);
       px = tracker.vx;
       py = tracker.vy;
@@ -245,7 +342,7 @@ class _CameraScreenState extends State<CameraScreen>
 
     final neutral = px.abs() < 0.01 && py.abs() < 0.01;
     if (neutral) {
-      if (idleSends >= 3) return; // como o app original: "parado" 3 vezes
+      if (idleSends >= 3) return; // "parado" 3 vezes, como o app original
       idleSends++;
     } else {
       idleSends = 0;
@@ -253,55 +350,174 @@ class _CameraScreenState extends State<CameraScreen>
     gimbal.sendSpeed(128 + (px * 127).round(), 128 + (py * 127).round());
   }
 
-  // ---------------- Gravação ----------------
+  void _cycleTrack() {
+    HapticFeedback.selectionClick();
+    setState(() {
+      trackMode = TrackMode.values[(trackMode.index + 1) % TrackMode.values.length];
+      tracker.profile = trackMode == TrackMode.esporte ? esporteProfile : vlogProfile;
+      trackId = null;
+      faceBox = null;
+      tracker.reset();
+      idleSends = 0;
+    });
+  }
 
-  Future<void> _toggleRecord() async {
+  // ---------------- Captura ----------------
+
+  Future<void> _shutter() async {
+    if (capturing || countdown != null) return;
+    if (recording) {
+      await _stopRecording();
+      return;
+    }
+    if (timerSec > 0) {
+      for (var i = timerSec; i > 0; i--) {
+        if (!mounted) return;
+        setState(() => countdown = i);
+        HapticFeedback.lightImpact();
+        await Future.delayed(const Duration(seconds: 1));
+      }
+      if (mounted) setState(() => countdown = null);
+    }
+    if (mode == CaptureMode.foto) {
+      await _takePhoto();
+    } else {
+      await _startRecording();
+    }
+  }
+
+  Future<void> _ensureGallery() async {
+    if (!await Gal.hasAccess()) await Gal.requestAccess();
+  }
+
+  Future<void> _takePhoto() async {
     final c = ctrl;
     if (c == null) return;
+    capturing = true;
+    HapticFeedback.mediumImpact();
     try {
-      if (!recording) {
-        if (!await Gal.hasAccess()) await Gal.requestAccess();
-        await c.stopImageStream();
-        await c.startVideoRecording(onAvailable: _onImage);
-        setState(() => recording = true);
-      } else {
-        final file = await c.stopVideoRecording();
-        setState(() => recording = false);
-        await Gal.putVideo(file.path, album: 'Gimbal');
-        _toast('Vídeo salvo na Galeria (álbum Gimbal)');
-        await c.startImageStream(_onImage);
-      }
+      await _ensureGallery();
+      final f = await c.takePicture();
+      await Gal.putImage(f.path, album: 'Gimbal');
+      setState(() {
+        lastPath = f.path;
+        lastIsVideo = false;
+      });
     } catch (e) {
-      _toast('Erro na gravação: $e');
+      _toast('Erro na foto: $e');
+    } finally {
+      capturing = false;
     }
+  }
+
+  Future<void> _startRecording() async {
+    final c = ctrl;
+    if (c == null) return;
+    capturing = true;
+    try {
+      await _ensureGallery();
+      await c.stopImageStream();
+      await c.startVideoRecording(onAvailable: _onImage);
+      HapticFeedback.heavyImpact();
+      recStart = DateTime.now();
+      recElapsed = Duration.zero;
+      recTimer = Timer.periodic(const Duration(milliseconds: 500), (_) {
+        if (recStart != null && mounted) {
+          setState(() => recElapsed = DateTime.now().difference(recStart!));
+        }
+      });
+      setState(() => recording = true);
+    } catch (e) {
+      _toast('Erro ao gravar: $e');
+    } finally {
+      capturing = false;
+    }
+  }
+
+  Future<void> _stopRecording() async {
+    final c = ctrl;
+    if (c == null) return;
+    capturing = true;
+    try {
+      final file = await c.stopVideoRecording();
+      recTimer?.cancel();
+      recStart = null;
+      HapticFeedback.heavyImpact();
+      setState(() => recording = false);
+      await Gal.putVideo(file.path, album: 'Gimbal');
+      setState(() {
+        lastPath = file.path;
+        lastIsVideo = true;
+      });
+      _toast('Vídeo salvo na Galeria (álbum Gimbal)');
+      await c.startImageStream(_onImage);
+    } catch (e) {
+      _toast('Erro ao salvar: $e');
+    } finally {
+      capturing = false;
+    }
+  }
+
+  Future<void> _openLast() async {
+    final p = lastPath;
+    if (p == null) {
+      _toast('Nada capturado ainda. Os arquivos ficam no álbum Gimbal da Galeria.');
+      return;
+    }
+    await OpenFilex.open(p);
   }
 
   // ---------------- Interface ----------------
 
   void _toast(String m) {
     if (!mounted) return;
-    ScaffoldMessenger.of(context)
-        .showSnackBar(SnackBar(content: Text(m), duration: const Duration(seconds: 2)));
+    ScaffoldMessenger.of(context).hideCurrentSnackBar();
+    ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+      content: Text(m),
+      duration: const Duration(seconds: 2),
+      behavior: SnackBarBehavior.floating,
+      margin: const EdgeInsets.fromLTRB(16, 0, 16, 220),
+    ));
   }
 
   Future<void> _savePrefs() async {
     final prefs = await SharedPreferences.getInstance();
     await prefs.setBool('invPan', invPan);
     await prefs.setBool('invTilt', invTilt);
+    await prefs.setBool('grid', showGrid);
+  }
+
+  String _fmt(Duration d) {
+    final m = d.inMinutes.toString().padLeft(2, '0');
+    final s = (d.inSeconds % 60).toString().padLeft(2, '0');
+    return d.inHours > 0 ? '${d.inHours}:$m:$s' : '$m:$s';
   }
 
   void _openSettings() {
     showModalBottomSheet(
       context: context,
+      showDragHandle: true,
       builder: (ctx) => StatefulBuilder(
         builder: (ctx, setSheet) => SafeArea(
           child: Column(
             mainAxisSize: MainAxisSize.min,
             children: [
               ListTile(
-                title: const Text('Gimbal'),
-                subtitle: Text('${gimbal.status}'
-                    '${gimbal.name.isNotEmpty ? '\nModelo: ${gimbal.name}' : ''}'),
+                leading: Icon(
+                  gimbal.connected ? Icons.bluetooth_connected : Icons.bluetooth_disabled,
+                  color: gimbal.connected ? Colors.greenAccent : null,
+                ),
+                title: Text(gimbal.connected ? gimbal.name : 'Gimbal'),
+                subtitle: Text(gimbal.status),
+              ),
+              SwitchListTile(
+                title: const Text('Grade de enquadramento'),
+                value: showGrid,
+                onChanged: (v) {
+                  setSheet(() => showGrid = v);
+                  setState(() {});
+                  _savePrefs();
+                },
               ),
               SwitchListTile(
                 title: const Text('Inverter giro (esquerda/direita)'),
@@ -347,72 +563,88 @@ class _CameraScreenState extends State<CameraScreen>
   @override
   Widget build(BuildContext context) {
     final c = ctrl;
-    final esporte = tracker.profile == esporteProfile;
 
     return Scaffold(
       backgroundColor: Colors.black,
       body: Stack(
         children: [
+          // Prévia da câmera
           Center(
             child: (c == null || !c.value.isInitialized)
-                ? const CircularProgressIndicator()
+                ? const CircularProgressIndicator(color: _amarelo)
                 : CameraPreview(
                     c,
-                    child: CustomPaint(
-                      painter: FacePainter(
-                        box: tracking ? faceBox : null,
-                        imageSize: imgSize,
-                        mirror: _isFront,
+                    child: LayoutBuilder(
+                      builder: (ctx, box) => GestureDetector(
+                        behavior: HitTestBehavior.opaque,
+                        onTapUp: (d) => _onPreviewTap(d, box.biggest),
+                        child: CustomPaint(
+                          size: box.biggest,
+                          painter: OverlayPainter(
+                            box: tracking ? faceBox : null,
+                            imageSize: imgSize,
+                            mirror: _isFront,
+                            grid: showGrid,
+                          ),
+                        ),
                       ),
                     ),
                   ),
           ),
 
+          // Contagem do timer
+          if (countdown != null)
+            Center(
+              child: Text(
+                '$countdown',
+                style: const TextStyle(
+                  fontSize: 140,
+                  fontWeight: FontWeight.w300,
+                  color: Colors.white,
+                  shadows: [Shadow(blurRadius: 12, color: Colors.black54)],
+                ),
+              ),
+            ),
+
           // Barra de cima
           SafeArea(
             child: Padding(
-              padding: const EdgeInsets.all(12),
+              padding: const EdgeInsets.fromLTRB(12, 8, 12, 0),
               child: Row(
                 children: [
-                  Expanded(
-                    child: GestureDetector(
-                      onTap: gimbal.connected ? null : gimbal.autoConnect,
-                      child: Container(
-                        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
-                        decoration: BoxDecoration(
-                          color: Colors.black54,
-                          borderRadius: BorderRadius.circular(20),
-                        ),
-                        child: Row(
-                          children: [
-                            Icon(
-                              gimbal.connected ? Icons.bluetooth_connected : Icons.bluetooth,
-                              size: 18,
-                              color: gimbal.connected ? Colors.greenAccent : Colors.white70,
-                            ),
-                            const SizedBox(width: 8),
-                            Expanded(
-                              child: Text(
-                                gimbal.connected && gimbal.yaw != null
-                                    ? '${gimbal.status}  •  ${gimbal.yaw!.toStringAsFixed(0)}°'
-                                    : gimbal.status,
-                                overflow: TextOverflow.ellipsis,
-                                style: const TextStyle(fontSize: 13),
-                              ),
-                            ),
-                          ],
-                        ),
+                  _GimbalChip(gimbal: gimbal),
+                  const Spacer(),
+                  if (recording)
+                    Container(
+                      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+                      decoration: BoxDecoration(
+                        color: Colors.red,
+                        borderRadius: BorderRadius.circular(6),
                       ),
+                      child: Text(_fmt(recElapsed),
+                          style: const TextStyle(
+                              fontWeight: FontWeight.w600,
+                              fontFeatures: [FontFeature.tabularFigures()])),
+                    )
+                  else ...[
+                    _TopButton(
+                      icon: timerSec == 0 ? Icons.timer_off_outlined : Icons.timer_outlined,
+                      label: timerSec == 0 ? null : '${timerSec}s',
+                      onTap: () {
+                        HapticFeedback.selectionClick();
+                        setState(() => timerSec = timerSec == 0 ? 3 : (timerSec == 3 ? 10 : 0));
+                      },
                     ),
-                  ),
-                  IconButton(
-                    onPressed: _switchCamera,
-                    icon: const Icon(Icons.cameraswitch),
-                  ),
-                  IconButton(
-                    onPressed: _openSettings,
-                    icon: const Icon(Icons.settings),
-                  ),
+                    _TopButton(
+                      icon: Icons.hd_outlined,
+                      label: _resNames[resIdx],
+                      onTap: _cycleResolution,
+                    ),
+                    _TopButton(
+                      icon: Icons.settings_outlined,
+                      onTap: _openSettings,
+                    ),
+                  ],
                 ],
               ),
             ),
@@ -421,83 +653,68 @@ class _CameraScreenState extends State<CameraScreen>
           // Parte de baixo
           Align(
             alignment: Alignment.bottomCenter,
-            child: SafeArea(
-              child: Padding(
-                padding: const EdgeInsets.fromLTRB(16, 0, 16, 16),
-                child: Column(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    Row(
-                      crossAxisAlignment: CrossAxisAlignment.end,
-                      children: [
-                        Joystick(
-                          onChanged: (o, active) {
-                            joy = o;
-                            joyActive = active;
-                          },
-                        ),
-                        const Spacer(),
-                        SegmentedButton<bool>(
-                          segments: const [
-                            ButtonSegment(value: false, label: Text('Vlog')),
-                            ButtonSegment(value: true, label: Text('Esporte')),
+            child: Container(
+              color: Colors.black54,
+              child: SafeArea(
+                top: false,
+                child: Padding(
+                  padding: const EdgeInsets.fromLTRB(16, 10, 16, 18),
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      _ZoomBar(
+                        min: minZoom,
+                        max: maxZoom,
+                        value: zoom,
+                        onSelect: _setZoom,
+                      ),
+                      const SizedBox(height: 10),
+                      if (!recording)
+                        Row(
+                          mainAxisAlignment: MainAxisAlignment.center,
+                          children: [
+                            _ModeTab(
+                              label: 'FOTO',
+                              selected: mode == CaptureMode.foto,
+                              onTap: () => setState(() => mode = CaptureMode.foto),
+                            ),
+                            const SizedBox(width: 24),
+                            _ModeTab(
+                              label: 'VÍDEO',
+                              selected: mode == CaptureMode.video,
+                              onTap: () => setState(() => mode = CaptureMode.video),
+                            ),
                           ],
-                          selected: {esporte},
-                          onSelectionChanged: (s) => setState(() {
-                            tracker.profile = s.first ? esporteProfile : vlogProfile;
-                          }),
                         ),
-                      ],
-                    ),
-                    const SizedBox(height: 16),
-                    Row(
-                      mainAxisAlignment: MainAxisAlignment.spaceEvenly,
-                      children: [
-                        _RoundButton(
-                          icon: tracking ? Icons.person_pin_circle : Icons.person_search,
-                          label: tracking ? 'Seguindo' : 'Seguir',
-                          active: tracking,
-                          onTap: () => setState(() {
-                            tracking = !tracking;
-                            trackId = null;
-                            faceBox = null;
-                            tracker.reset();
-                          }),
-                        ),
-                        GestureDetector(
-                          onTap: _toggleRecord,
-                          child: Container(
-                            width: 76,
-                            height: 76,
-                            decoration: BoxDecoration(
-                              shape: BoxShape.circle,
-                              border: Border.all(color: Colors.white, width: 4),
-                            ),
-                            child: Center(
-                              child: AnimatedContainer(
-                                duration: const Duration(milliseconds: 200),
-                                width: recording ? 28 : 58,
-                                height: recording ? 28 : 58,
-                                decoration: BoxDecoration(
-                                  color: Colors.red,
-                                  borderRadius: BorderRadius.circular(recording ? 6 : 29),
-                                ),
-                              ),
-                            ),
+                      const SizedBox(height: 14),
+                      Row(
+                        mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                        children: [
+                          _GalleryButton(
+                            path: lastPath,
+                            isVideo: lastIsVideo,
+                            onTap: _openLast,
                           ),
-                        ),
-                        _RoundButton(
-                          icon: Icons.center_focus_strong,
-                          label: 'Parar',
-                          active: false,
-                          onTap: () {
-                            tracker.reset();
-                            idleSends = 0;
-                          },
-                        ),
-                      ],
-                    ),
-                  ],
+                          _ShutterButton(
+                            video: mode == CaptureMode.video,
+                            recording: recording,
+                            onTap: _shutter,
+                          ),
+                          Column(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              _CircleIcon(
+                                icon: Icons.cameraswitch_outlined,
+                                onTap: _switchCamera,
+                              ),
+                            ],
+                          ),
+                        ],
+                      ),
+                      const SizedBox(height: 14),
+                      _TrackSelector(mode: trackMode, onTap: _cycleTrack),
+                    ],
+                  ),
                 ),
               ),
             ),
@@ -508,116 +725,296 @@ class _CameraScreenState extends State<CameraScreen>
   }
 }
 
-class _RoundButton extends StatelessWidget {
-  final IconData icon;
-  final String label;
-  final bool active;
-  final VoidCallback onTap;
+// ---------------- Componentes ----------------
 
-  const _RoundButton({
-    required this.icon,
-    required this.label,
-    required this.active,
-    required this.onTap,
-  });
+class _GimbalChip extends StatelessWidget {
+  final Gimbal gimbal;
+  const _GimbalChip({required this.gimbal});
+
+  @override
+  Widget build(BuildContext context) {
+    final ok = gimbal.connected;
+    return GestureDetector(
+      onTap: ok ? null : gimbal.autoConnect,
+      child: Container(
+        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+        decoration: BoxDecoration(
+          color: Colors.black45,
+          borderRadius: BorderRadius.circular(16),
+        ),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Container(
+              width: 8,
+              height: 8,
+              decoration: BoxDecoration(
+                shape: BoxShape.circle,
+                color: ok ? Colors.greenAccent : Colors.orangeAccent,
+              ),
+            ),
+            const SizedBox(width: 6),
+            Text(
+              ok ? 'Gimbal' : 'Sem gimbal',
+              style: const TextStyle(fontSize: 13),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+class _TopButton extends StatelessWidget {
+  final IconData icon;
+  final String? label;
+  final VoidCallback onTap;
+  const _TopButton({required this.icon, this.label, required this.onTap});
+
+  @override
+  Widget build(BuildContext context) {
+    return InkWell(
+      borderRadius: BorderRadius.circular(16),
+      onTap: onTap,
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Icon(icon, size: 22),
+            if (label != null) ...[
+              const SizedBox(width: 3),
+              Text(label!, style: const TextStyle(fontSize: 12)),
+            ],
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+class _ModeTab extends StatelessWidget {
+  final String label;
+  final bool selected;
+  final VoidCallback onTap;
+  const _ModeTab({required this.label, required this.selected, required this.onTap});
+
+  @override
+  Widget build(BuildContext context) {
+    return GestureDetector(
+      onTap: () {
+        HapticFeedback.selectionClick();
+        onTap();
+      },
+      child: Text(
+        label,
+        style: TextStyle(
+          fontSize: 14,
+          letterSpacing: 1.2,
+          fontWeight: selected ? FontWeight.w700 : FontWeight.w400,
+          color: selected ? _amarelo : Colors.white70,
+        ),
+      ),
+    );
+  }
+}
+
+class _ShutterButton extends StatelessWidget {
+  final bool video;
+  final bool recording;
+  final VoidCallback onTap;
+  const _ShutterButton({required this.video, required this.recording, required this.onTap});
 
   @override
   Widget build(BuildContext context) {
     return GestureDetector(
       onTap: onTap,
-      child: Column(
+      child: Container(
+        width: 78,
+        height: 78,
+        decoration: BoxDecoration(
+          shape: BoxShape.circle,
+          border: Border.all(color: Colors.white, width: 4),
+        ),
+        child: Center(
+          child: AnimatedContainer(
+            duration: const Duration(milliseconds: 180),
+            width: recording ? 28 : 60,
+            height: recording ? 28 : 60,
+            decoration: BoxDecoration(
+              color: video ? Colors.red : Colors.white,
+              borderRadius: BorderRadius.circular(recording ? 6 : 30),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _GalleryButton extends StatelessWidget {
+  final String? path;
+  final bool isVideo;
+  final VoidCallback onTap;
+  const _GalleryButton({required this.path, required this.isVideo, required this.onTap});
+
+  @override
+  Widget build(BuildContext context) {
+    Widget inner;
+    if (path != null && !isVideo) {
+      inner = Image.file(File(path!), fit: BoxFit.cover, width: 52, height: 52);
+    } else {
+      inner = Icon(
+        path != null ? Icons.play_circle_outline : Icons.photo_library_outlined,
+        color: Colors.white,
+      );
+    }
+    return GestureDetector(
+      onTap: onTap,
+      child: Container(
+        width: 52,
+        height: 52,
+        clipBehavior: Clip.antiAlias,
+        decoration: BoxDecoration(
+          color: Colors.white12,
+          borderRadius: BorderRadius.circular(12),
+          border: Border.all(color: Colors.white54, width: 1.5),
+        ),
+        child: Center(child: inner),
+      ),
+    );
+  }
+}
+
+class _CircleIcon extends StatelessWidget {
+  final IconData icon;
+  final VoidCallback onTap;
+  const _CircleIcon({required this.icon, required this.onTap});
+
+  @override
+  Widget build(BuildContext context) {
+    return GestureDetector(
+      onTap: onTap,
+      child: Container(
+        width: 52,
+        height: 52,
+        decoration: const BoxDecoration(shape: BoxShape.circle, color: Colors.white12),
+        child: Icon(icon, color: Colors.white),
+      ),
+    );
+  }
+}
+
+class _ZoomBar extends StatelessWidget {
+  final double min, max, value;
+  final ValueChanged<double> onSelect;
+  const _ZoomBar({required this.min, required this.max, required this.value, required this.onSelect});
+
+  @override
+  Widget build(BuildContext context) {
+    final levels = <double>[if (min <= 0.6) 0.5, 1, if (max >= 2) 2, if (max >= 4) 4];
+    if (levels.length < 2) return const SizedBox.shrink();
+    return Container(
+      padding: const EdgeInsets.all(3),
+      decoration: BoxDecoration(color: Colors.black38, borderRadius: BorderRadius.circular(20)),
+      child: Row(
         mainAxisSize: MainAxisSize.min,
         children: [
-          Container(
-            width: 52,
-            height: 52,
-            decoration: BoxDecoration(
-              shape: BoxShape.circle,
-              color: active ? Colors.greenAccent.withOpacity(0.9) : Colors.black54,
+          for (final l in levels)
+            GestureDetector(
+              onTap: () => onSelect(l == 0.5 ? min : l),
+              child: Container(
+                margin: const EdgeInsets.symmetric(horizontal: 2),
+                width: 36,
+                height: 36,
+                alignment: Alignment.center,
+                decoration: BoxDecoration(
+                  shape: BoxShape.circle,
+                  color: (value - (l == 0.5 ? min : l)).abs() < 0.05 ? Colors.white24 : Colors.transparent,
+                ),
+                child: Text(
+                  l == 0.5 ? '.5' : '${l.toStringAsFixed(0)}x',
+                  style: TextStyle(
+                    fontSize: 12,
+                    fontWeight: FontWeight.w600,
+                    color: (value - (l == 0.5 ? min : l)).abs() < 0.05 ? _amarelo : Colors.white,
+                  ),
+                ),
+              ),
             ),
-            child: Icon(icon, color: active ? Colors.black : Colors.white),
-          ),
-          const SizedBox(height: 4),
-          Text(label, style: const TextStyle(fontSize: 12)),
         ],
       ),
     );
   }
 }
 
-/// Joystick na tela: arrastar gira o gimbal; soltar para suavemente.
-class Joystick extends StatefulWidget {
-  final void Function(Offset value, bool active) onChanged;
-  const Joystick({super.key, required this.onChanged});
-
-  @override
-  State<Joystick> createState() => _JoystickState();
-}
-
-class _JoystickState extends State<Joystick> {
-  static const double size = 120;
-  Offset knob = Offset.zero;
-
-  void _update(Offset local) {
-    final c = const Offset(size / 2, size / 2);
-    var d = local - c;
-    final r = size / 2;
-    if (d.distance > r) d = d / d.distance * r;
-    setState(() => knob = d);
-    var v = Offset(d.dx / r, d.dy / r);
-    // curva suave: movimentos pequenos ficam mais precisos
-    v = Offset(v.dx * v.dx.abs(), v.dy * v.dy.abs());
-    widget.onChanged(v, true);
-  }
-
-  void _end() {
-    setState(() => knob = Offset.zero);
-    widget.onChanged(Offset.zero, false);
-  }
+class _TrackSelector extends StatelessWidget {
+  final TrackMode mode;
+  final VoidCallback onTap;
+  const _TrackSelector({required this.mode, required this.onTap});
 
   @override
   Widget build(BuildContext context) {
+    final on = mode != TrackMode.off;
+    final label = switch (mode) {
+      TrackMode.off => 'Seguir: desligado',
+      TrackMode.vlog => 'Seguir: Vlog (suave)',
+      TrackMode.esporte => 'Seguir: Esporte (rápido)',
+    };
     return GestureDetector(
-      onPanStart: (d) => _update(d.localPosition),
-      onPanUpdate: (d) => _update(d.localPosition),
-      onPanEnd: (_) => _end(),
-      onPanCancel: _end,
-      child: Container(
-        width: size,
-        height: size,
+      onTap: onTap,
+      child: AnimatedContainer(
+        duration: const Duration(milliseconds: 200),
+        padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
         decoration: BoxDecoration(
-          shape: BoxShape.circle,
-          color: Colors.black45,
-          border: Border.all(color: Colors.white38),
+          color: on ? _amarelo : Colors.white12,
+          borderRadius: BorderRadius.circular(20),
         ),
-        child: Center(
-          child: Transform.translate(
-            offset: knob,
-            child: Container(
-              width: 44,
-              height: 44,
-              decoration: const BoxDecoration(
-                shape: BoxShape.circle,
-                color: Colors.white70,
-              ),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Icon(
+              mode == TrackMode.esporte
+                  ? Icons.directions_run
+                  : (on ? Icons.face_retouching_natural : Icons.person_off_outlined),
+              size: 18,
+              color: on ? Colors.black : Colors.white,
             ),
-          ),
+            const SizedBox(width: 6),
+            Text(label,
+                style: TextStyle(
+                    fontSize: 13,
+                    fontWeight: FontWeight.w600,
+                    color: on ? Colors.black : Colors.white)),
+          ],
         ),
       ),
     );
   }
 }
 
-/// Desenha o quadro em volta do rosto que está sendo seguido.
-class FacePainter extends CustomPainter {
+/// Desenha a grade de terços e o quadro em volta da pessoa seguida.
+class OverlayPainter extends CustomPainter {
   final Rect? box;
   final Size? imageSize;
   final bool mirror;
+  final bool grid;
 
-  FacePainter({required this.box, required this.imageSize, required this.mirror});
+  OverlayPainter({required this.box, required this.imageSize, required this.mirror, required this.grid});
 
   @override
   void paint(Canvas canvas, Size size) {
+    if (grid) {
+      final g = Paint()
+        ..color = Colors.white38
+        ..strokeWidth = 0.8;
+      for (var i = 1; i < 3; i++) {
+        final x = size.width * i / 3, y = size.height * i / 3;
+        canvas.drawLine(Offset(x, 0), Offset(x, size.height), g);
+        canvas.drawLine(Offset(0, y), Offset(size.width, y), g);
+      }
+    }
+
     final b = box, s = imageSize;
     if (b == null || s == null) return;
     final sx = size.width / s.width, sy = size.height / s.height;
@@ -628,16 +1025,24 @@ class FacePainter extends CustomPainter {
       right = r;
     }
     final rect = Rect.fromLTRB(left, b.top * sy, right, b.bottom * sy);
-    final paint = Paint()
-      ..color = Colors.greenAccent
+    final p = Paint()
+      ..color = _amarelo
       ..style = PaintingStyle.stroke
-      ..strokeWidth = 3;
-    canvas.drawRRect(RRect.fromRectAndRadius(rect, const Radius.circular(12)), paint);
-    final c = rect.center;
-    canvas.drawCircle(c, math.max(3, rect.width * 0.02), paint..style = PaintingStyle.fill);
+      ..strokeWidth = 2.5;
+    // cantos em vez de quadrado inteiro
+    final c = math.min(rect.width, rect.height) * 0.25;
+    void corner(Offset o, double dx, double dy) {
+      canvas.drawLine(o, o + Offset(dx, 0), p);
+      canvas.drawLine(o, o + Offset(0, dy), p);
+    }
+
+    corner(rect.topLeft, c, c);
+    corner(rect.topRight, -c, c);
+    corner(rect.bottomLeft, c, -c);
+    corner(rect.bottomRight, -c, -c);
   }
 
   @override
-  bool shouldRepaint(covariant FacePainter old) =>
-      old.box != box || old.imageSize != imageSize || old.mirror != mirror;
+  bool shouldRepaint(covariant OverlayPainter old) =>
+      old.box != box || old.imageSize != imageSize || old.mirror != mirror || old.grid != grid;
 }
