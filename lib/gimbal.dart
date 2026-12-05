@@ -19,7 +19,10 @@ class Gimbal extends ChangeNotifier {
   bool usePrefix = false;
   bool _connecting = false;
   bool _busy = false;
+  List<int>? _pending; // último pacote que chegou enquanto outro era enviado
   bool _wantConnected = true;
+  Timer? _retry;
+  DateTime _lastAngleNotify = DateTime.fromMillisecondsSinceEpoch(0);
 
   /// Ângulos aproximados enviados pelo gimbal (graus, escala a confirmar).
   double? pitch, roll, yaw;
@@ -38,14 +41,27 @@ class Gimbal extends ChangeNotifier {
     final prefs = await SharedPreferences.getInstance();
     await prefs.remove('gimbal_id');
     _wantConnected = false;
-    await device?.disconnect();
+    _retry?.cancel();
+    try {
+      await device?.disconnect();
+    } catch (_) {}
     _write = null;
     _set('Gimbal esquecido');
     _wantConnected = true;
   }
 
+  /// Sem gimbal: tenta de novo a cada 15 s enquanto o app estiver aberto.
+  void _scheduleRetry() {
+    _retry?.cancel();
+    if (!_wantConnected) return;
+    _retry = Timer(const Duration(seconds: 15), () {
+      if (!connected) autoConnect();
+    });
+  }
+
   Future<void> autoConnect() async {
     if (connected || _connecting) return;
+    _retry?.cancel();
     _connecting = true;
     _set('Procurando gimbal...');
     try {
@@ -106,7 +122,12 @@ class Gimbal extends ChangeNotifier {
           }
         }
       });
-      await FlutterBluePlus.startScan(timeout: const Duration(seconds: 10));
+      try {
+        await FlutterBluePlus.startScan(timeout: const Duration(seconds: 10));
+      } catch (e) {
+        await sub.cancel();
+        rethrow;
+      }
       final end = DateTime.now().add(const Duration(seconds: 10));
       while (found == null && DateTime.now().isBefore(end)) {
         await Future.delayed(const Duration(milliseconds: 200));
@@ -124,6 +145,7 @@ class Gimbal extends ChangeNotifier {
       _set('Erro ao conectar: $e');
     } finally {
       _connecting = false;
+      if (!connected) _scheduleRetry();
     }
   }
 
@@ -163,9 +185,13 @@ class Gimbal extends ChangeNotifier {
       return;
     }
     if (nt != null) {
-      await nt.setNotifyValue(true);
-      await _notifSub?.cancel();
-      _notifSub = nt.onValueReceived.listen(_onData);
+      try {
+        await nt.setNotifyValue(true);
+        await _notifSub?.cancel();
+        _notifSub = nt.onValueReceived.listen(_onData);
+      } catch (_) {
+        // sem ângulos na tela, mas o controle funciona igual
+      }
     }
     _write = w;
     _set('Conectado: $n');
@@ -174,6 +200,7 @@ class Gimbal extends ChangeNotifier {
     _connSub = d.connectionState.listen((s) {
       if (s == BluetoothConnectionState.disconnected && _write != null) {
         _write = null;
+        _pending = null;
         _set('Conexão perdida. Reconectando...');
         if (_wantConnected) {
           Future.delayed(const Duration(seconds: 2), autoConnect);
@@ -200,7 +227,11 @@ class Gimbal extends ChangeNotifier {
       pitch = s16(3) / 10;
       roll = s16(5) / 10;
       yaw = s16(7) / 10;
-      notifyListeners();
+      final now = DateTime.now();
+      if (now.difference(_lastAngleNotify).inMilliseconds > 200) {
+        _lastAngleNotify = now;
+        notifyListeners();
+      }
     }
   }
 
@@ -220,14 +251,27 @@ class Gimbal extends ChangeNotifier {
   }
 
   Future<void> _send(List<int> bytes) async {
-    final w = _write;
-    if (w == null || _busy) return;
+    if (_write == null) return;
+    if (_busy) {
+      // guarda só o mais novo; ele sai assim que o envio atual terminar
+      _pending = bytes;
+      return;
+    }
     _busy = true;
+    List<int>? next = bytes;
     try {
-      await w.write(bytes,
-          withoutResponse: w.properties.writeWithoutResponse, timeout: 2);
-    } catch (_) {
-      // um pacote perdido não importa: o próximo chega em ~60 ms
+      while (next != null) {
+        final w = _write;
+        if (w == null) break;
+        try {
+          await w.write(next,
+              withoutResponse: w.properties.writeWithoutResponse, timeout: 2);
+        } catch (_) {
+          // um pacote perdido não importa: o próximo chega em ~60 ms
+        }
+        next = _pending;
+        _pending = null;
+      }
     } finally {
       _busy = false;
     }
