@@ -27,6 +27,9 @@ class Tracker {
   DateTime? _lastT;
   DateTime _lastFace = DateTime.fromMillisecondsSinceEpoch(0);
 
+  double get ex => _ex;
+  double get ey => _ey;
+
   bool get hasFace =>
       DateTime.now().difference(_lastFace).inMilliseconds < 600;
 
