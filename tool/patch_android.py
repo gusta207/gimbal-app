@@ -97,3 +97,42 @@ subprojects { p ->
 """
         root_groovy.write_text(t, encoding="utf-8")
         print("compileSdk dos plugins forçado (groovy)")
+
+# --- Tela sempre acesa enquanto o app está aberto ---
+for act in (android / "app" / "src" / "main").rglob("MainActivity.*"):
+    src = act.read_text(encoding="utf-8")
+    if "FLAG_KEEP_SCREEN_ON" in src:
+        continue
+    pkg = re.search(r"^package\s+([\w.]+)", src, re.M)
+    pkg = pkg.group(1) if pkg else "com.gimbalapp.gimbal_app"
+    if act.suffix == ".kt":
+        act.write_text(f"""package {pkg}
+
+import android.os.Bundle
+import android.view.WindowManager
+import io.flutter.embedding.android.FlutterActivity
+
+class MainActivity : FlutterActivity() {{
+    override fun onCreate(savedInstanceState: Bundle?) {{
+        super.onCreate(savedInstanceState)
+        // não deixa a tela apagar enquanto o app está aberto
+        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+    }}
+}}
+""", encoding="utf-8")
+    else:
+        act.write_text(f"""package {pkg};
+
+import android.os.Bundle;
+import android.view.WindowManager;
+import io.flutter.embedding.android.FlutterActivity;
+
+public class MainActivity extends FlutterActivity {{
+    @Override
+    protected void onCreate(Bundle savedInstanceState) {{
+        super.onCreate(savedInstanceState);
+        getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+    }}
+}}
+""", encoding="utf-8")
+    print("Tela sempre acesa:", act.name)
