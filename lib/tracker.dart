@@ -13,16 +13,27 @@
 class TrackProfile {
   final String name;
   final double deadZone; // dentro disso (fração de meia tela) o gimbal para
-  final double kp; // força da correção pelo erro
-  final double kd; // quanto segue a velocidade da própria pessoa
-  final double vmax; // velocidade máxima (0..1 do motor)
+  final double kp; // rapidez da correção (por segundo), já dividida pelo ganho aprendido G
+  final double kd; // quanto da velocidade da própria pessoa ele acompanha (0..1)
+  final double vmax; // velocidade máxima (0..1 do motor) na horizontal
   final double amax; // aceleração máxima por segundo (suavidade)
+  final int startMs; // a pessoa precisa ficar fora do centro por esse tempo para ele reagir
+  final double pvStart; // velocidade da pessoa que já faz ele reagir na hora
 
-  const TrackProfile(this.name, this.deadZone, this.kp, this.kd, this.vmax, this.amax);
+  const TrackProfile(this.name, this.deadZone, this.kp, this.kd, this.vmax, this.amax,
+      {this.startMs = 0, this.pvStart = 0.6});
 }
 
-const vlogProfile = TrackProfile('Vlog', 0.10, 1.0, 0.3, 0.40, 1.6);
-const esporteProfile = TrackProfile('Esporte', 0.06, 1.6, 0.6, 0.80, 4.0);
+// Vlog: área central grande e só reage se você sair dela por 0,35 s
+// (olhar para o lado ou mexer a cabeça não move o gimbal)
+const vlogProfile = TrackProfile('Vlog', 0.15, 2.0, 0.3, 0.40, 1.6, startMs: 350, pvStart: 9);
+const esporteProfile = TrackProfile('Esporte', 0.08, 2.6, 0.8, 0.60, 3.0, startMs: 80, pvStart: 0.8);
+
+/// O eixo vertical (inclinação) tem curso curto: anda mais devagar que o horizontal.
+const _tiltScale = 0.5;
+
+/// Quanto da velocidade da pessoa entra na previsão de onde ela estará.
+const _predict = 0.7;
 
 class _Axis {
   double est = 0; // onde a pessoa deve estar agora (-1..1), já descontando a câmera
@@ -37,6 +48,7 @@ class _Axis {
   DateTime? satSince;
   double satErr = 0;
   DateTime? pauseUntil;
+  DateTime? outSince; // desde quando está fora do centro (antes de começar a corrigir)
 
   void reset() {
     pv = 0;
@@ -46,6 +58,7 @@ class _Axis {
     lastFrame = null;
     satSince = null;
     pauseUntil = null;
+    outSince = null;
   }
 }
 
@@ -56,8 +69,15 @@ class Tracker {
   final List<(DateTime, double, double)> _hist = []; // comandos enviados (tempo, vx, vy)
   DateTime _lastFace = DateTime.fromMillisecondsSinceEpoch(0);
 
-  double get vx => _x.v;
-  double get vy => _y.v;
+  /// Abaixo de ~16% da velocidade o motor do gimbal nem se mexe (visto no log:
+  /// comandos de 116–121 não moviam nada). Então qualquer movimento pedido
+  /// começa já acima desse mínimo.
+  static const minOut = 0.16;
+  static double _out(double v) => v.abs() < 0.005 ? 0 : v.sign * (minOut + (1 - minOut) * v.abs());
+
+  /// Velocidade a enviar ao gimbal (-1..1), já compensando o mínimo do motor.
+  double get vx => _out(_x.v);
+  double get vy => _out(_y.v);
   double get ex => _x.meas;
   double get ey => _y.meas;
   double get gx => _x.g;
@@ -120,7 +140,9 @@ class Tracker {
     a.lastFrame = ft;
     a.meas = m;
     // desconta o quanto a câmera já girou desde que a foto foi tirada
-    a.est = m - a.g * _integral(axis, ft, now) + a.pv * now.difference(ft).inMicroseconds / 1e6 * profile.kd;
+    final e = m - a.g * _integral(axis, ft, now) + a.pv * now.difference(ft).inMicroseconds / 1e6 * _predict;
+    // suaviza a tremidinha da caixa do rosto entre uma leitura e outra
+    a.est = fresh ? a.est + (e - a.est) * 0.6 : e;
   }
 
   void reset() {
@@ -137,6 +159,8 @@ class Tracker {
     // sem leitura nova há muito tempo: vai parando
     final k = age < 300 ? 1.0 : (1 - (age - 300) / 400).clamp(0.0, 1.0).toDouble();
     for (final a in [_x, _y]) {
+      final scale = identical(a, _y) ? _tiltScale : 1.0;
+      final vmax = profile.vmax * scale;
       var target = 0.0;
       final paused = a.pauseUntil != null && now.isBefore(a.pauseUntil!);
       if (paused) {
@@ -144,27 +168,39 @@ class Tracker {
       } else if (has) {
         final e = a.est;
         final dz = profile.deadZone;
-        // histerese: só volta a corrigir quando sai bem do centro
+        // histerese: para ao chegar perto do centro e só volta a corrigir
+        // quando a pessoa sai da área central por um tempinho
         if (a.moving) {
-          if (e.abs() < dz * 0.6 && a.pv.abs() < 0.15) a.moving = false;
+          if (e.abs() < dz * 0.8 && a.pv.abs() < 0.3) {
+            a.moving = false;
+            a.outSince = null;
+          }
+        } else if (a.pv.abs() > profile.pvStart) {
+          a.moving = true;
+        } else if (e.abs() > dz * 1.6) {
+          a.outSince ??= now;
+          if (now.difference(a.outSince!).inMilliseconds >= profile.startMs) a.moving = true;
         } else {
-          if (e.abs() > dz * 1.8 || a.pv.abs() > 0.5) a.moving = true;
+          a.outSince = null;
         }
         if (a.moving) {
           final ee = e.abs() <= dz * 0.5 ? 0.0 : e - e.sign * dz * 0.5;
-          target = (profile.kp * ee + profile.kd * a.pv) * k;
-          target = target.clamp(-profile.vmax, profile.vmax).toDouble();
+          // dividir pelo G aprendido deixa a reação igual em qualquer gimbal:
+          // gimbal que gira rápido recebe comandos menores
+          final g = a.g < 0.8 ? 0.8 : a.g;
+          target = (profile.kp * ee + profile.kd * a.pv) / g * k * scale;
+          target = target.clamp(-vmax, vmax).toDouble();
         }
       } else {
         a.moving = false;
       }
       // girando no máximo há 2,5 s e o alvo não chegou mais perto do centro?
       // (fim de curso do gimbal ou a IA seguindo algo que se move junto) -> para um pouco
-      if (target.abs() >= profile.vmax * 0.95 && has) {
+      if (target.abs() >= vmax * 0.95 && has) {
         if (a.satSince == null) {
           a.satSince = now;
           a.satErr = a.meas.abs();
-        } else if (now.difference(a.satSince!).inMilliseconds > 2500) {
+        } else if (now.difference(a.satSince!).inMilliseconds > (identical(a, _y) ? 1200 : 2500)) {
           if (a.meas.abs() > a.satErr - 0.1) {
             a.pauseUntil = now.add(const Duration(milliseconds: 2500));
             a.moving = false;
@@ -181,7 +217,7 @@ class Tracker {
       if (a.v.abs() < 0.004) a.v = 0;
       // entre uma leitura e outra, a pessoa "anda" na imagem conforme a câmera gira
       a.est -= a.g * a.v * dt;
-      a.est += a.pv * profile.kd * dt;
+      a.est += a.pv * _predict * dt;
       a.est = a.est.clamp(-1.5, 1.5).toDouble();
     }
     _hist.add((now, _x.v, _y.v));
