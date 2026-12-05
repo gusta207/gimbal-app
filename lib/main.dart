@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:typed_data';
 import 'dart:ui' show FontFeature;
 
 import 'package:camera/camera.dart';
@@ -108,6 +109,15 @@ class _CameraScreenState extends State<CameraScreen> with WidgetsBindingObserver
   List<Rect> otherBoxes = [];
   List<(Rect, int?)> candidates = []; // para escolher tocando na tela
   Size? imgSize;
+
+  // diagnóstico
+  bool showDebug = true;
+  int? rotFixed; // rotação que funcionou (graus)
+  int rotTry = 0; // índice da rotação em teste
+  int emptyFrames = 0;
+  int framesIn = 0, detections = 0;
+  String camInfo = '';
+  int lastPan = 128, lastTilt = 128;
 
   Timer? tick;
   DateTime lastTick = DateTime.now();
@@ -246,6 +256,8 @@ class _CameraScreenState extends State<CameraScreen> with WidgetsBindingObserver
     HapticFeedback.selectionClick();
     camIdx = (camIdx + 1) % cams.length;
     _clearTrack();
+    rotFixed = null;
+    rotTry = 0;
     await _startCamera();
   }
 
@@ -382,25 +394,64 @@ class _CameraScreenState extends State<CameraScreen> with WidgetsBindingObserver
     if (mounted) setState(() => hist = [for (final b in bins) b / mx]);
   }
 
-  InputImageRotation _rotation() {
+  int _rotGuess() {
     final s = cams[camIdx].sensorOrientation;
     // aparelho travado em paisagem (girado 90°)
-    final deg = _isFront ? (s + 90) % 360 : (s - 90 + 360) % 360;
-    return InputImageRotationValue.fromRawValue(deg) ?? InputImageRotation.rotation0deg;
+    return _isFront ? (s + 90) % 360 : (s - 90 + 360) % 360;
+  }
+
+  /// Rotação usada pela IA. Se não achar nada por um tempo, testa as outras sozinha.
+  int _rotDeg() {
+    if (rotFixed != null) return rotFixed!;
+    final g = _rotGuess();
+    final opts = [g, (g + 90) % 360, (g + 270) % 360, (g + 180) % 360];
+    return opts[rotTry % 4];
+  }
+
+  /// Converte YUV de 3 planos em NV21 (o formato que a IA do Android espera).
+  Uint8List? _nv21(CameraImage img) {
+    if (img.planes.length == 1) return img.planes.first.bytes;
+    if (img.planes.length < 3) return null;
+    final w = img.width, h = img.height;
+    final out = Uint8List(w * h * 3 ~/ 2);
+    final yp = img.planes[0];
+    var o = 0;
+    for (var r = 0; r < h; r++) {
+      final start = r * yp.bytesPerRow;
+      final end = start + w;
+      if (end > yp.bytes.length) break;
+      out.setRange(o, o + w, yp.bytes, start);
+      o += w;
+    }
+    o = w * h;
+    final u = img.planes[1], v = img.planes[2];
+    final ups = u.bytesPerPixel ?? 1, vps = v.bytesPerPixel ?? 1;
+    for (var r = 0; r < h ~/ 2; r++) {
+      for (var c = 0; c < w ~/ 2; c++) {
+        final vi = r * v.bytesPerRow + c * vps;
+        final ui = r * u.bytesPerRow + c * ups;
+        if (vi >= v.bytes.length || ui >= u.bytes.length) break;
+        out[o++] = v.bytes[vi];
+        out[o++] = u.bytes[ui];
+      }
+    }
+    return out;
   }
 
   Future<void> _detect(CameraImage img) async {
-    final rot = _rotation();
-    final fmt = InputImageFormatValue.fromRawValue(img.format.raw);
-    if (fmt == null || img.planes.length != 1) return;
-    final plane = img.planes.first;
+    framesIn++;
+    camInfo = '${img.width}x${img.height} fmt ${img.format.raw} planos ${img.planes.length}';
+    final deg = _rotDeg();
+    final rot = InputImageRotationValue.fromRawValue(deg) ?? InputImageRotation.rotation0deg;
+    final bytes = _nv21(img);
+    if (bytes == null) return;
     final input = InputImage.fromBytes(
-      bytes: plane.bytes,
+      bytes: bytes,
       metadata: InputImageMetadata(
         size: Size(img.width.toDouble(), img.height.toDouble()),
         rotation: rot,
-        format: fmt,
-        bytesPerRow: plane.bytesPerRow,
+        format: InputImageFormat.nv21,
+        bytesPerRow: img.planes.length == 1 ? img.planes.first.bytesPerRow : img.width,
       ),
     );
     final sideways = rot == InputImageRotation.rotation90deg || rot == InputImageRotation.rotation270deg;
@@ -477,6 +528,17 @@ class _CameraScreenState extends State<CameraScreen> with WidgetsBindingObserver
     if (!mounted) return;
     imgSize = upright;
     candidates = cands;
+    if (main != null) {
+      detections++;
+      emptyFrames = 0;
+      rotFixed ??= deg; // achou: guarda essa rotação
+    } else if (rotFixed == null) {
+      emptyFrames++;
+      if (emptyFrames > 12) {
+        emptyFrames = 0;
+        rotTry++; // tenta a próxima rotação
+      }
+    }
     if (main != null) {
       final c = center ?? main.center;
       tracker.onFace((c.dx / upright.width) * 2 - 1, (c.dy / upright.height) * 2 - 1);
@@ -564,7 +626,9 @@ class _CameraScreenState extends State<CameraScreen> with WidgetsBindingObserver
     } else {
       idleSends = 0;
     }
-    gimbal.sendSpeed(128 + (px * 127).round(), 128 + (py * 127).round());
+    lastPan = 128 + (px * 127).round();
+    lastTilt = 128 + (py * 127).round();
+    gimbal.sendSpeed(lastPan, lastTilt);
   }
 
   void _setTarget(TrackTarget tg, bool fast) {
@@ -728,6 +792,14 @@ class _CameraScreenState extends State<CameraScreen> with WidgetsBindingObserver
                   subtitle: Text(gimbal.status),
                 ),
                 SwitchListTile(
+                  title: const Text('Painel de diagnóstico'),
+                  value: showDebug,
+                  onChanged: (v) {
+                    setSheet(() => showDebug = v);
+                    setState(() {});
+                  },
+                ),
+                SwitchListTile(
                   title: const Text('Modo foto (em vez de vídeo)'),
                   value: photoMode,
                   onChanged: (v) {
@@ -867,6 +939,25 @@ class _CameraScreenState extends State<CameraScreen> with WidgetsBindingObserver
                     ],
                   ),
                 ),
+
+                if (showDebug)
+                  Positioned(
+                    left: 12,
+                    top: 70,
+                    child: Container(
+                      padding: const EdgeInsets.all(8),
+                      color: Colors.black54,
+                      child: Text(
+                        'Imagem: $camInfo\n'
+                        'Quadros analisados: $framesIn   achados: $detections\n'
+                        'Rotação IA: ${_rotDeg()}° ${rotFixed != null ? '(travada)' : '(testando)'}\n'
+                        'Gimbal: ${gimbal.connected ? 'conectado' : 'desconectado'}  '
+                        'envio pan $lastPan  tilt $lastTilt\n'
+                        'Rastreio: ${trackTargetName(target)}',
+                        style: const TextStyle(fontSize: 11, fontFamily: 'monospace', color: Colors.greenAccent),
+                      ),
+                    ),
+                  ),
 
                 if (countdown != null)
                   Center(
