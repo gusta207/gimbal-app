@@ -138,6 +138,7 @@ class _CameraScreenState extends State<CameraScreen> with WidgetsBindingObserver
   bool _starting = false; // câmera sendo aberta
   bool _loggedFormat = false;
   int _lastDeviceDeg = -1;
+  int _lastStalls = 0;
   int _secFrames = 0, _secHits = 0, _latSum = 0, _latN = 0;
   DateTime _lastSummary = DateTime.now();
   DateTime _lastKey = DateTime.fromMillisecondsSinceEpoch(0);
@@ -303,7 +304,7 @@ class _CameraScreenState extends State<CameraScreen> with WidgetsBindingObserver
       aeAfLocked = false;
       await c.startImageStream(_onImage);
       ctrl = c;
-      AppLog.add('CAMERA', 'Pronta: prévia ${c.value.previewSize}, zoom $minZoom–$maxZoom, EV $minEv–$maxEv');
+      AppLog.add('CAMERA', 'Pronta: prévia ${c.value.previewSize?.width.toInt()}x${c.value.previewSize?.height.toInt()}, zoom $minZoom–$maxZoom, EV $minEv–$maxEv');
       _loggedFormat = false;
     } catch (e) {
       ctrl = c;
@@ -654,6 +655,10 @@ class _CameraScreenState extends State<CameraScreen> with WidgetsBindingObserver
     final s = now.difference(_lastSummary).inMilliseconds / 1000;
     if (s < 2) return;
     _lastSummary = now;
+    if (tracker.stalls != _lastStalls) {
+      _lastStalls = tracker.stalls;
+      _toast('O alvo não chega ao centro: pausei o gimbal (fim de curso ou alvo errado)');
+    }
     if (tracking) {
       AppLog.add(
           'RASTREIO',
@@ -663,7 +668,7 @@ class _CameraScreenState extends State<CameraScreen> with WidgetsBindingObserver
               'vel ${tracker.vx.toStringAsFixed(2)}/${tracker.vy.toStringAsFixed(2)} '
               'pan $lastPan tilt $lastTilt atraso IA ${_latN == 0 ? '-' : '${_latSum ~/ _latN}ms'} '
               'G ${tracker.gx.toStringAsFixed(2)}/${tracker.gy.toStringAsFixed(2)} '
-              '${tracker.settled ? 'centralizado' : 'corrigindo'} '
+              '${tracker.settled ? 'centralizado' : 'corrigindo'} travas ${tracker.stalls} '
               'enviados ${gimbal.sent} recebidos ${gimbal.received}');
     }
     _secFrames = 0;
