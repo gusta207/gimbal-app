@@ -1,6 +1,5 @@
 import 'dart:async';
-import 'dart:typed_data';
-import 'dart:ui' show FontFeature;
+import 'dart:ui' show PlatformDispatcher;
 
 import 'package:camera/camera.dart';
 import 'package:flutter/material.dart';
@@ -16,10 +15,21 @@ import 'package:shared_preferences/shared_preferences.dart';
 import 'gimbal.dart';
 import 'tracker.dart';
 import 'dji.dart';
+import 'log.dart';
 import 'widgets.dart';
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
+  await AppLog.init();
+  // qualquer erro inesperado vai para o registro
+  FlutterError.onError = (d) {
+    AppLog.add('ERRO', '${d.exceptionAsString()}\n${(d.stack ?? StackTrace.empty).toString().split('\n').take(6).join('\n')}');
+    FlutterError.presentError(d);
+  };
+  PlatformDispatcher.instance.onError = (e, st) {
+    AppLog.add('ERRO', '$e\n${st.toString().split('\n').take(6).join('\n')}');
+    return true;
+  };
   await SystemChrome.setPreferredOrientations([
     DeviceOrientation.landscapeLeft,
     DeviceOrientation.landscapeRight,
@@ -126,6 +136,10 @@ class _CameraScreenState extends State<CameraScreen> with WidgetsBindingObserver
 
   Timer? tick;
   bool _starting = false; // câmera sendo aberta
+  bool _loggedFormat = false;
+  int _lastDeviceDeg = -1;
+  int _secFrames = 0, _secHits = 0;
+  DateTime _lastSummary = DateTime.now();
   DateTime _lastKey = DateTime.fromMillisecondsSinceEpoch(0);
   DateTime lastTick = DateTime.now();
   int idleSends = 0;
@@ -195,6 +209,8 @@ class _CameraScreenState extends State<CameraScreen> with WidgetsBindingObserver
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
+    AppLog.add('APP', 'Estado: ${state.name}');
+    if (state == AppLifecycleState.paused) AppLog.save();
     final c = ctrl;
     if (state == AppLifecycleState.inactive) {
       if (c != null && !recording) {
@@ -215,6 +231,7 @@ class _CameraScreenState extends State<CameraScreen> with WidgetsBindingObserver
         k == LogicalKeyboardKey.camera ||
         k == LogicalKeyboardKey.mediaPlayPause;
     if (!shutterKey) return false;
+    if (e is KeyDownEvent) AppLog.add('BOTAO', 'Tecla ${k.keyLabel.isEmpty ? k.debugName : k.keyLabel}');
     if (e is KeyDownEvent) {
       final now = DateTime.now();
       if (now.difference(_lastKey).inMilliseconds > 600) {
@@ -259,9 +276,12 @@ class _CameraScreenState extends State<CameraScreen> with WidgetsBindingObserver
     } catch (_) {}
 
     CameraController c;
+    AppLog.add('CAMERA', 'Abrindo ${_isFront ? 'frontal' : 'traseira'} (sensor ${cams[camIdx].sensorOrientation}°), '
+        '${_resNames[resIdx]} $fps fps');
     try {
       c = await _makeController(true);
-    } catch (_) {
+    } catch (e) {
+      AppLog.add('CAMERA', 'Recusou $fps fps: $e');
       // esse FPS não é aceito nessa resolução: volta pro automático
       try {
         c = await _makeController(false);
@@ -283,6 +303,8 @@ class _CameraScreenState extends State<CameraScreen> with WidgetsBindingObserver
       aeAfLocked = false;
       await c.startImageStream(_onImage);
       ctrl = c;
+      AppLog.add('CAMERA', 'Pronta: prévia ${c.value.previewSize}, zoom $minZoom–$maxZoom, EV $minEv–$maxEv');
+      _loggedFormat = false;
     } catch (e) {
       ctrl = c;
       _toast('Erro na câmera: $e');
@@ -318,15 +340,6 @@ class _CameraScreenState extends State<CameraScreen> with WidgetsBindingObserver
     await _startCamera();
   }
 
-  Future<void> _pickFps() async {
-    if (recording) return;
-    final r = await pickOption<int>(context, 'Quadros por segundo', [24, 25, 30, 60], (f) => '$f fps', fps);
-    if (r == null || r == fps) return;
-    fps = r;
-    await _savePrefs();
-    await _startCamera();
-  }
-
   int _mm(double z) => (26 * z).round();
 
   Future<void> _pickZoom() async {
@@ -339,56 +352,6 @@ class _CameraScreenState extends State<CameraScreen> with WidgetsBindingObserver
       await ctrl?.setZoomLevel(zoom);
     } catch (_) {}
     setState(() {});
-  }
-
-  Future<void> _pickTimer() async {
-    final r = await pickOption<int>(context, 'Timer', [0, 3, 10], (s) => s == 0 ? 'Desligado' : '$s s', timerSec);
-    if (r != null) setState(() => timerSec = r);
-  }
-
-  void _evSheet() {
-    final top = maxEv > minEv ? maxEv : minEv + 1;
-    showModalBottomSheet(
-      context: context,
-      backgroundColor: painel,
-      builder: (ctx) => StatefulBuilder(
-        builder: (ctx, setSheet) => SafeArea(
-          child: Padding(
-            padding: const EdgeInsets.fromLTRB(24, 16, 24, 24),
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                Text('Exposição  ${ev >= 0 ? '+' : ''}${ev.toStringAsFixed(1)} EV',
-                    style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w600)),
-                Slider(
-                  min: minEv,
-                  max: top,
-                  divisions: ((top - minEv) * 3).round().clamp(1, 60).toInt(),
-                  value: ev.clamp(minEv, top).toDouble(),
-                  onChanged: (v) async {
-                    setSheet(() => ev = v);
-                    setState(() {});
-                    try {
-                      await ctrl?.setExposureOffset(v);
-                    } catch (_) {}
-                  },
-                ),
-                TextButton(
-                  onPressed: () async {
-                    setSheet(() => ev = 0);
-                    setState(() {});
-                    try {
-                      await ctrl?.setExposureOffset(0);
-                    } catch (_) {}
-                  },
-                  child: const Text('Zerar'),
-                ),
-              ],
-            ),
-          ),
-        ),
-      ),
-    );
   }
 
   Future<void> _toggleLock() async {
@@ -410,7 +373,10 @@ class _CameraScreenState extends State<CameraScreen> with WidgetsBindingObserver
   void _onImage(CameraImage img) {
     if (busy || !tracking) return;
     busy = true;
-    _detect(img).whenComplete(() => busy = false);
+    _detect(img).catchError((Object e, StackTrace st) {
+      AppLog.throttled('detErr', const Duration(seconds: 5), 'ERRO',
+          'IA: $e\n${st.toString().split('\n').take(3).join('\n')}');
+    }).whenComplete(() => busy = false);
   }
 
   /// Quanto o celular está girado agora (0 em pé, 90/270 deitado).
@@ -469,6 +435,16 @@ class _CameraScreenState extends State<CameraScreen> with WidgetsBindingObserver
   Future<void> _detect(CameraImage img) async {
     framesIn++;
     camInfo = '${img.width}x${img.height} fmt ${img.format.raw} planos ${img.planes.length}';
+    _secFrames++;
+    if (!_loggedFormat) {
+      _loggedFormat = true;
+      AppLog.add('IA', 'Imagem $camInfo, bytesPerRow ${img.planes.first.bytesPerRow}');
+    }
+    final dd = _deviceDeg();
+    if (dd != _lastDeviceDeg) {
+      _lastDeviceDeg = dd;
+      AppLog.add('IA', 'Celular girado ${dd}° → rotação da IA ${_rotDeg()}°');
+    }
     final deg = _rotDeg();
     final rot = InputImageRotationValue.fromRawValue(deg) ?? InputImageRotation.rotation0deg;
     final bytes = _nv21(img);
@@ -559,13 +535,18 @@ class _CameraScreenState extends State<CameraScreen> with WidgetsBindingObserver
     candidates = cands;
     if (main != null) {
       detections++;
+      _secHits++;
       emptyFrames = 0;
-      rotOffset ??= (deg - _rotGuess() + 360) % 360; // achou: guarda a correção
+      if (rotOffset == null) {
+        rotOffset = (deg - _rotGuess() + 360) % 360; // achou: guarda a correção
+        AppLog.add('IA', 'Achou ${trackTargetName(target)} com rotação $deg° (correção $rotOffset°)');
+      }
     } else if (rotOffset == null) {
       emptyFrames++;
       if (emptyFrames > 12) {
         emptyFrames = 0;
         rotTry++; // tenta a próxima rotação
+        AppLog.add('IA', 'Nada encontrado; testando rotação ${_rotDeg()}°');
       }
     }
     if (main != null) {
@@ -662,10 +643,31 @@ class _CameraScreenState extends State<CameraScreen> with WidgetsBindingObserver
     lastPan = 128 + (px * 127).round();
     lastTilt = 128 + (py * 127).round();
     gimbal.sendSpeed(lastPan, lastTilt);
+    _summary();
+  }
+
+  /// Uma linha a cada 2 s com o estado do rastreio (só com rastreio ligado).
+  void _summary() {
+    final now = DateTime.now();
+    final s = now.difference(_lastSummary).inMilliseconds / 1000;
+    if (s < 2) return;
+    _lastSummary = now;
+    if (tracking) {
+      AppLog.add(
+          'RASTREIO',
+          '${trackTargetName(target)}/${fastMove ? 'esporte' : 'vlog'} '
+              'quadros ${(_secFrames / s).toStringAsFixed(1)}/s achados ${(_secHits / s).toStringAsFixed(1)}/s '
+              'erro x ${tracker.ex.toStringAsFixed(2)} y ${tracker.ey.toStringAsFixed(2)} '
+              'vel ${tracker.vx.toStringAsFixed(2)}/${tracker.vy.toStringAsFixed(2)} '
+              'pan $lastPan tilt $lastTilt enviados ${gimbal.sent} recebidos ${gimbal.received}');
+    }
+    _secFrames = 0;
+    _secHits = 0;
   }
 
   void _setTarget(TrackTarget tg, bool fast) {
     HapticFeedback.selectionClick();
+    AppLog.add('RASTREIO', 'Alvo: ${trackTargetName(tg)}, ${fast ? 'esporte' : 'vlog'}');
     setState(() {
       target = tg;
       fastMove = fast;
@@ -744,6 +746,7 @@ class _CameraScreenState extends State<CameraScreen> with WidgetsBindingObserver
       } catch (_) {}
       await c.startVideoRecording(onAvailable: _onImage);
       HapticFeedback.heavyImpact();
+      AppLog.add('GRAVACAO', 'Começou (${_resNames[resIdx]} $fps fps)');
       recStart = DateTime.now();
       uiTimer?.cancel();
       uiTimer = Timer.periodic(const Duration(milliseconds: 100), (_) {
@@ -767,6 +770,7 @@ class _CameraScreenState extends State<CameraScreen> with WidgetsBindingObserver
     XFile? file;
     try {
       file = await c.stopVideoRecording();
+      AppLog.add('GRAVACAO', 'Parou: ${file.path}');
       HapticFeedback.heavyImpact();
     } catch (e) {
       _toast('Erro ao parar a gravação: $e');
@@ -810,6 +814,7 @@ class _CameraScreenState extends State<CameraScreen> with WidgetsBindingObserver
   }
 
   void _toast(String m) {
+    AppLog.add('AVISO', m);
     if (!mounted) return;
     ScaffoldMessenger.of(context).hideCurrentSnackBar();
     ScaffoldMessenger.of(context).showSnackBar(SnackBar(
@@ -874,6 +879,15 @@ class _CameraScreenState extends State<CameraScreen> with WidgetsBindingObserver
                   },
                 ),
                 ListTile(
+                  leading: const Icon(Icons.receipt_long),
+                  title: const Text('Registro (log) do app'),
+                  subtitle: const Text('Para copiar e mandar no chat quando algo der errado'),
+                  onTap: () {
+                    Navigator.pop(ctx);
+                    _openLog();
+                  },
+                ),
+                ListTile(
                   leading: const Icon(Icons.bluetooth_searching),
                   title: const Text('Conectar de novo'),
                   onTap: () {
@@ -895,6 +909,10 @@ class _CameraScreenState extends State<CameraScreen> with WidgetsBindingObserver
         ),
       ),
     );
+  }
+
+  void _openLog() {
+    Navigator.of(context).push(MaterialPageRoute(builder: (_) => const LogScreen()));
   }
 
   // ---------------- Tela (estilo DJI) ----------------
@@ -1302,6 +1320,80 @@ class _CameraScreenState extends State<CameraScreen> with WidgetsBindingObserver
           ),
         ),
       ],
+    );
+  }
+}
+
+/// Tela com o registro: copiar para colar no chat ou apagar.
+class LogScreen extends StatefulWidget {
+  const LogScreen({super.key});
+
+  @override
+  State<LogScreen> createState() => _LogScreenState();
+}
+
+class _LogScreenState extends State<LogScreen> {
+  Timer? _t;
+
+  @override
+  void initState() {
+    super.initState();
+    _t = Timer.periodic(const Duration(seconds: 1), (_) {
+      if (mounted) setState(() {});
+    });
+  }
+
+  @override
+  void dispose() {
+    _t?.cancel();
+    super.dispose();
+  }
+
+  Future<void> _copy() async {
+    await Clipboard.setData(ClipboardData(text: AppLog.export()));
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('Log copiado! Agora é só colar na conversa com o Claude.')));
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final lines = AppLog.lines;
+    return Scaffold(
+      appBar: AppBar(
+        title: Text('Registro · v$appVersion'),
+        actions: [
+          IconButton(
+            tooltip: 'Apagar',
+            icon: const Icon(Icons.delete_outline),
+            onPressed: () => setState(AppLog.clear),
+          ),
+        ],
+      ),
+      floatingActionButton: FloatingActionButton.extended(
+        onPressed: _copy,
+        icon: const Icon(Icons.copy),
+        label: const Text('Copiar log'),
+      ),
+      body: lines.isEmpty
+          ? const Center(child: Text('Nada registrado ainda'))
+          : ListView.builder(
+              reverse: true,
+              padding: const EdgeInsets.fromLTRB(8, 8, 8, 90),
+              itemCount: lines.length,
+              itemBuilder: (_, i) {
+                final l = lines[lines.length - 1 - i];
+                final err = l.contains('[ERRO]');
+                return Padding(
+                  padding: const EdgeInsets.symmetric(vertical: 1),
+                  child: Text(l,
+                      style: TextStyle(
+                          fontFamily: 'monospace',
+                          fontSize: 11,
+                          color: err ? Colors.redAccent : Colors.white70)),
+                );
+              },
+            ),
     );
   }
 }
