@@ -13,7 +13,7 @@ class TrackProfile {
 }
 
 const vlogProfile = TrackProfile('Vlog', 0.12, 1.4, 0.25, 0.45, 1.6);
-const esporteProfile = TrackProfile('Esporte', 0.05, 2.2, 0.6, 1.0, 6.0);
+const esporteProfile = TrackProfile('Esporte', 0.08, 1.5, 0.3, 0.75, 3.5);
 
 class Tracker {
   TrackProfile profile = vlogProfile;
@@ -44,6 +44,11 @@ class Tracker {
       _fvx = 0;
       _fvy = 0;
     }
+    // passou do centro desde a última leitura? freia para não ficar indo e voltando
+    if (recent && _lex != null) {
+      if (_lex! * nx < 0 && nx.abs() > 0.02) vx = 0;
+      if (_ley! * ny < 0 && ny.abs() > 0.02) vy = 0;
+    }
     _lex = nx;
     _ley = ny;
     _lastT = now;
@@ -63,8 +68,11 @@ class Tracker {
   void step(double dt) {
     var tx = 0.0, ty = 0.0;
     if (hasFace) {
-      tx = _cmd(_ex, _fvx);
-      ty = _cmd(_ey, _fvy);
+      // leitura velha (IA atrasada): o gimbal já andou, então reage menos
+      final age = DateTime.now().difference(_lastFace).inMilliseconds;
+      final k = age < 150 ? 1.0 : (1 - (age - 150) / 300).clamp(0.0, 1.0).toDouble();
+      tx = _cmd(_ex, _fvx) * k;
+      ty = _cmd(_ey, _fvy) * k;
     }
     vx = _ramp(vx, tx, dt);
     vy = _ramp(vy, ty, dt);
@@ -74,7 +82,10 @@ class Tracker {
     final p = profile;
     final m = e.abs();
     final ee = m <= p.deadZone ? 0.0 : e.sign * (m - p.deadZone) / (1 - p.deadZone);
-    var v = p.kp * ee + p.kd * fv;
+    // previsão só ajuda quando a pessoa está se afastando do centro;
+    // se está voltando, não empurra mais (evita passar do ponto)
+    final pred = (fv * e > 0) ? p.kd * fv : 0.0;
+    var v = p.kp * ee + pred;
     if (ee == 0 && fv.abs() < 0.3) v = 0;
     return v.clamp(-p.vmax, p.vmax).toDouble();
   }
