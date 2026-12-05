@@ -105,8 +105,6 @@ class _CameraScreenState extends State<CameraScreen> with WidgetsBindingObserver
   DateTime? recStart;
   Timer? uiTimer;
   String? lastPath;
-  List<double> hist = const [];
-  DateTime lastHist = DateTime.fromMillisecondsSinceEpoch(0);
 
   // tracking
   int? trackId; // rosto ou objeto escolhido
@@ -127,6 +125,8 @@ class _CameraScreenState extends State<CameraScreen> with WidgetsBindingObserver
   int lastPan = 128, lastTilt = 128;
 
   Timer? tick;
+  bool _starting = false; // câmera sendo aberta
+  DateTime _lastKey = DateTime.fromMillisecondsSinceEpoch(0);
   DateTime lastTick = DateTime.now();
   int idleSends = 0;
 
@@ -161,13 +161,22 @@ class _CameraScreenState extends State<CameraScreen> with WidgetsBindingObserver
     resIdx = prefs.getInt('res') ?? 1;
     fps = prefs.getInt('fps') ?? 30;
 
-    cams = await availableCameras();
+    // o gimbal e o envio de comandos começam mesmo se a câmera falhar
+    tick = Timer.periodic(const Duration(milliseconds: 60), (_) => _onTick());
+    gimbal.autoConnect();
+
+    try {
+      cams = await availableCameras();
+    } catch (_) {
+      cams = [];
+    }
+    if (cams.isEmpty) {
+      _toast('Nenhuma câmera disponível. Verifique a permissão de câmera.');
+      return;
+    }
     final back = cams.indexWhere((c) => c.lensDirection == CameraLensDirection.back);
     camIdx = back >= 0 ? back : 0;
     await _startCamera();
-
-    gimbal.autoConnect();
-    tick = Timer.periodic(const Duration(milliseconds: 60), (_) => _onTick());
   }
 
   @override
@@ -193,7 +202,7 @@ class _CameraScreenState extends State<CameraScreen> with WidgetsBindingObserver
         c.dispose();
       }
     } else if (state == AppLifecycleState.resumed) {
-      if (ctrl == null && cams.isNotEmpty) _startCamera();
+      if (ctrl == null && cams.isNotEmpty && !_starting) _startCamera();
       gimbal.autoConnect();
     }
   }
@@ -206,7 +215,13 @@ class _CameraScreenState extends State<CameraScreen> with WidgetsBindingObserver
         k == LogicalKeyboardKey.camera ||
         k == LogicalKeyboardKey.mediaPlayPause;
     if (!shutterKey) return false;
-    if (e is KeyDownEvent) _shutter();
+    if (e is KeyDownEvent) {
+      final now = DateTime.now();
+      if (now.difference(_lastKey).inMilliseconds > 600) {
+        _lastKey = now;
+        _shutter();
+      }
+    }
     return true;
   }
 
@@ -226,18 +241,36 @@ class _CameraScreenState extends State<CameraScreen> with WidgetsBindingObserver
   }
 
   Future<void> _startCamera() async {
+    if (_starting || cams.isEmpty) return;
+    _starting = true;
+    try {
+      await _startCameraInner();
+    } finally {
+      _starting = false;
+    }
+  }
+
+  Future<void> _startCameraInner() async {
     final old = ctrl;
     ctrl = null;
     if (mounted) setState(() {});
-    await old?.dispose();
+    try {
+      await old?.dispose();
+    } catch (_) {}
 
     CameraController c;
     try {
       c = await _makeController(true);
     } catch (_) {
       // esse FPS não é aceito nessa resolução: volta pro automático
-      c = await _makeController(false);
-      _toast('$fps fps não suportado em ${_resNames[resIdx]}; usando o padrão');
+      try {
+        c = await _makeController(false);
+        _toast('$fps fps não suportado em ${_resNames[resIdx]}; usando o padrão');
+      } catch (e) {
+        _toast('Não consegui abrir a câmera: $e');
+        if (mounted) setState(() {});
+        return;
+      }
     }
     try {
       minZoom = await c.getMinZoomLevel();
@@ -375,29 +408,9 @@ class _CameraScreenState extends State<CameraScreen> with WidgetsBindingObserver
   // ---------------- Imagem: histograma e rosto ----------------
 
   void _onImage(CameraImage img) {
-    final now = DateTime.now();
-    if (now.difference(lastHist).inMilliseconds > 250) {
-      lastHist = now;
-      _computeHist(img);
-    }
     if (busy || !tracking) return;
     busy = true;
     _detect(img).whenComplete(() => busy = false);
-  }
-
-  void _computeHist(CameraImage img) {
-    final y = img.planes.first.bytes;
-    final n = (img.width * img.height).clamp(0, y.length).toInt();
-    const nb = 48;
-    final bins = List<double>.filled(nb, 0);
-    for (var i = 0; i < n; i += 61) {
-      bins[(y[i] * nb) >> 8] += 1;
-    }
-    var mx = 1.0;
-    for (final b in bins) {
-      if (b > mx) mx = b;
-    }
-    if (mounted) setState(() => hist = [for (final b in bins) b / mx]);
   }
 
   /// Quanto o celular está girado agora (0 em pé, 90/270 deitado).
@@ -474,6 +487,7 @@ class _CameraScreenState extends State<CameraScreen> with WidgetsBindingObserver
         ? Size(img.height.toDouble(), img.width.toDouble())
         : Size(img.width.toDouble(), img.height.toDouble());
 
+    final forTarget = target;
     Rect? main;
     var others = <Rect>[];
     var cands = <(Rect, int?)>[];
@@ -540,7 +554,7 @@ class _CameraScreenState extends State<CameraScreen> with WidgetsBindingObserver
         }
     }
 
-    if (!mounted) return;
+    if (!mounted || target != forTarget) return;
     imgSize = upright;
     candidates = cands;
     if (main != null) {
@@ -622,7 +636,11 @@ class _CameraScreenState extends State<CameraScreen> with WidgetsBindingObserver
     final now = DateTime.now();
     final dt = now.difference(lastTick).inMicroseconds / 1e6;
     lastTick = now;
-    if (!gimbal.connected) return;
+    if (!gimbal.connected) {
+      tracker.reset();
+      idleSends = 0;
+      return;
+    }
 
     var px = 0.0, py = 0.0;
     if (tracking) {
@@ -721,16 +739,22 @@ class _CameraScreenState extends State<CameraScreen> with WidgetsBindingObserver
     capturing = true;
     try {
       await _ensureGallery();
-      await c.stopImageStream();
+      try {
+        await c.stopImageStream();
+      } catch (_) {}
       await c.startVideoRecording(onAvailable: _onImage);
       HapticFeedback.heavyImpact();
       recStart = DateTime.now();
-      uiTimer = Timer.periodic(const Duration(milliseconds: 40), (_) {
+      uiTimer?.cancel();
+      uiTimer = Timer.periodic(const Duration(milliseconds: 100), (_) {
         if (mounted) setState(() {});
       });
       setState(() => recording = true);
     } catch (e) {
       _toast('Erro ao gravar: $e');
+      try {
+        if (!c.value.isStreamingImages) await c.startImageStream(_onImage);
+      } catch (_) {}
     } finally {
       capturing = false;
     }
@@ -740,16 +764,25 @@ class _CameraScreenState extends State<CameraScreen> with WidgetsBindingObserver
     final c = ctrl;
     if (c == null) return;
     capturing = true;
+    XFile? file;
     try {
-      final file = await c.stopVideoRecording();
-      uiTimer?.cancel();
-      recStart = null;
+      file = await c.stopVideoRecording();
       HapticFeedback.heavyImpact();
-      setState(() => recording = false);
-      await Gal.putVideo(file.path, album: 'Gimbal');
-      lastPath = file.path;
-      _toast('Vídeo salvo na Galeria (álbum Gimbal)');
-      await c.startImageStream(_onImage);
+    } catch (e) {
+      _toast('Erro ao parar a gravação: $e');
+    }
+    uiTimer?.cancel();
+    recStart = null;
+    if (mounted) setState(() => recording = false);
+    try {
+      if (!c.value.isStreamingImages) await c.startImageStream(_onImage);
+    } catch (_) {}
+    try {
+      if (file != null) {
+        await Gal.putVideo(file.path, album: 'Gimbal');
+        lastPath = file.path;
+        _toast('Vídeo salvo na Galeria (álbum Gimbal)');
+      }
     } catch (e) {
       _toast('Erro ao salvar: $e');
     } finally {
