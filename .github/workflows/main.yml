@@ -29,6 +29,12 @@ jobs:
       - name: Baixar dependências
         run: flutter pub get
 
+      - name: Verificar o código (erros e avisos)
+        run: |
+          flutter analyze --no-fatal-infos --no-fatal-warnings lib > analise.txt 2>&1 || true
+          cat analise.txt
+          { echo '## Verificação do código'; echo '```'; cat analise.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+
       - name: Compilar APK
         run: flutter build apk --release
 
