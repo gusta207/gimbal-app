@@ -15,6 +15,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 
 import 'gimbal.dart';
 import 'tracker.dart';
+import 'dji.dart';
 import 'widgets.dart';
 
 Future<void> main() async {
@@ -115,7 +116,9 @@ class _CameraScreenState extends State<CameraScreen> with WidgetsBindingObserver
   Size? imgSize;
 
   // diagnóstico
-  bool showDebug = true;
+  bool showDebug = false;
+  bool proOpen = false; // painel ISO / obturador / EV
+  bool proManual = false;
   int? rotOffset; // correção de rotação que funcionou (graus)
   int rotTry = 0; // índice da rotação em teste
   int emptyFrames = 0;
@@ -861,7 +864,7 @@ class _CameraScreenState extends State<CameraScreen> with WidgetsBindingObserver
     );
   }
 
-  // ---------------- Tela ----------------
+  // ---------------- Tela (estilo DJI) ----------------
 
   Widget _preview() {
     final c = ctrl;
@@ -874,7 +877,13 @@ class _CameraScreenState extends State<CameraScreen> with WidgetsBindingObserver
         child: LayoutBuilder(
           builder: (ctx, box) => GestureDetector(
             behavior: HitTestBehavior.opaque,
-            onTapUp: (d) => _onPreviewTap(d, box.biggest),
+            onTapUp: (d) {
+              if (proOpen) {
+                setState(() => proOpen = false);
+                return;
+              }
+              _onPreviewTap(d, box.biggest);
+            },
             child: CustomPaint(
               size: box.biggest,
               painter: OverlayPainter(
@@ -893,37 +902,215 @@ class _CameraScreenState extends State<CameraScreen> with WidgetsBindingObserver
     );
   }
 
-  Widget _timecodeText(double size) => FittedBox(
-        fit: BoxFit.scaleDown,
-        child: Text(
-          _timecode(),
-          style: TextStyle(
-            fontSize: size,
-            fontWeight: FontWeight.w500,
-            color: recording ? Colors.redAccent : Colors.white,
-            fontFeatures: const [FontFeature.tabularFigures()],
-            shadows: const [Shadow(blurRadius: 6, color: Colors.black87)],
+  String _evText() => '${ev >= 0 ? '+' : ''}${ev.toStringAsFixed(1)}';
+
+  Future<void> _setEv(double v) async {
+    setState(() => ev = v);
+    try {
+      await ctrl?.setExposureOffset(v);
+    } catch (_) {}
+  }
+
+  Future<void> _setZoom(double z) async {
+    setState(() => zoom = z);
+    try {
+      await ctrl?.setZoomLevel(z);
+    } catch (_) {}
+  }
+
+  Future<void> _setRes(int i) async {
+    if (recording || i == resIdx) return;
+    resIdx = i;
+    await _savePrefs();
+    await _startCamera();
+  }
+
+  Future<void> _setFps(int f) async {
+    if (recording || f == fps) return;
+    fps = f;
+    await _savePrefs();
+    await _startCamera();
+  }
+
+  void _cycleTimer() {
+    const opts = [0, 3, 10];
+    setState(() => timerSec = opts[(opts.indexOf(timerSec) + 1) % opts.length]);
+    _toast(timerSec == 0 ? 'Timer desligado' : 'Timer ${timerSec}s');
+  }
+
+  void _setMode(int i) {
+    if (recording) return;
+    HapticFeedback.selectionClick();
+    setState(() => photoMode = i == 0);
+    _savePrefs();
+  }
+
+  Widget _timecodeText(double size) => Text(
+        _timecode(),
+        style: TextStyle(
+          fontSize: size,
+          fontWeight: FontWeight.w600,
+          color: Colors.white,
+          fontFeatures: const [FontFeature.tabularFigures()],
+          shadows: const [Shadow(blurRadius: 6, color: Colors.black87)],
+        ),
+      );
+
+  /// Tempo de gravação no topo (bolinha vermelha), só enquanto grava.
+  Widget _recBadge() => Container(
+        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+        decoration: BoxDecoration(color: Colors.black54, borderRadius: BorderRadius.circular(14)),
+        child: Row(mainAxisSize: MainAxisSize.min, children: [
+          Container(width: 9, height: 9, decoration: const BoxDecoration(color: Colors.red, shape: BoxShape.circle)),
+          const SizedBox(width: 6),
+          _timecodeText(15),
+        ]),
+      );
+
+  /// Barra de status do canto superior direito.
+  Widget _statusBar() {
+    final g = gimbal.connected;
+    return Row(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        DjiPill(
+          icon: Icons.control_camera,
+          text: g ? (gimbal.yaw != null ? '${gimbal.yaw!.toStringAsFixed(0)}°' : 'OK') : 'Sem gimbal',
+          color: g ? Colors.white : Colors.orangeAccent,
+          onTap: g ? null : gimbal.autoConnect,
+        ),
+        DjiPill(
+          icon: trackTargetIcon(target),
+          text: tracking ? (fastMove ? 'Esporte' : 'Vlog') : '',
+          color: tracking ? amarelo : Colors.white70,
+          onTap: _openTrackSheet,
+        ),
+        DjiPill(text: '${_resNames[resIdx]} · $fps', onTap: _pickRes),
+        DjiPill(text: '${zoom.toStringAsFixed(zoom < 1 ? 1 : 0)}x', onTap: _pickZoom),
+      ],
+    );
+  }
+
+  /// Leitura de exposição embaixo da imagem.
+  Widget _readout() => GestureDetector(
+        onTap: () => setState(() => proOpen = !proOpen),
+        child: Container(
+          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+          decoration: BoxDecoration(color: Colors.black38, borderRadius: BorderRadius.circular(6)),
+          child: Text(
+            'OBT AUTO    ISO AUTO    EV ${_evText()}${aeAfLocked ? '    AE/AF L' : ''}',
+            style: const TextStyle(fontSize: 12.5, fontWeight: FontWeight.w600, letterSpacing: 0.3),
           ),
         ),
       );
 
-  List<Widget> _statsLeft() => [
-        TopStat(label: 'LENTE', value: '${_mm(zoom)}mm', onTap: _pickZoom),
-        TopStat(label: 'FPS', value: '$fps', onTap: _pickFps),
-        const TopStat(label: 'OBTUR.', value: 'AUTO', dim: true),
-        TopStat(label: 'EXP', value: '${ev >= 0 ? '+' : ''}${ev.toStringAsFixed(1)}', onTap: _evSheet),
-      ];
-
-  List<Widget> _statsRight() => [
-        const TopStat(label: 'ISO', value: 'AUTO', dim: true),
-        const TopStat(label: 'WB', value: 'AUTO', dim: true),
-        TopStat(label: 'TIMER', value: timerSec == 0 ? '—' : '${timerSec}s', onTap: _pickTimer),
-        const SizedBox(width: 6),
-        Padding(
-          padding: const EdgeInsets.only(top: 4),
-          child: ResBadge(res: _resNames[resIdx], onTap: _pickRes),
+  Widget _proRow(String title, Widget child) => Padding(
+        padding: const EdgeInsets.fromLTRB(12, 8, 12, 8),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text(title, style: const TextStyle(fontSize: 12, color: Colors.white60)),
+            const SizedBox(height: 6),
+            child,
+          ],
         ),
-      ];
+      );
+
+  /// Painel profissional (como o "M / AUTO" da DJI).
+  Widget _proPanel(double width) {
+    final evTop = maxEv > minEv ? maxEv : minEv;
+    const divider = Divider(height: 1, color: Colors.white12);
+    return Container(
+      width: width,
+      constraints: const BoxConstraints(maxHeight: 420),
+      decoration: BoxDecoration(color: djiFundo, borderRadius: BorderRadius.circular(8)),
+      child: SingleChildScrollView(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Row(
+              children: [
+                Expanded(child: _modeTab('M', proManual, () => setState(() => proManual = true))),
+                Expanded(child: _modeTab('AUTO', !proManual, () => setState(() => proManual = false))),
+              ],
+            ),
+            if (proManual)
+              const Padding(
+                padding: EdgeInsets.fromLTRB(12, 8, 12, 0),
+                child: Text('ISO e obturador manuais chegam na próxima versão (precisa de módulo nativo).',
+                    style: TextStyle(fontSize: 11, color: Colors.white54)),
+              ),
+            _proRow('ISO', const DjiChoices<String>(values: ['AUTO', '100', '200', '400', '800'], selected: 'AUTO', label: _id)),
+            divider,
+            _proRow('Obturador',
+                const DjiChoices<String>(values: ['AUTO', '1/60', '1/120', '1/240', '1/500'], selected: 'AUTO', label: _id)),
+            divider,
+            _proRow(
+              'EV',
+              DjiRuler(
+                value: ev.clamp(minEv, evTop).toDouble(),
+                min: minEv,
+                max: evTop,
+                step: 1 / 3,
+                label: (v) => '${v >= 0 ? '+' : ''}${v.toStringAsFixed(1)}',
+                onChanged: _setEv,
+              ),
+            ),
+            divider,
+            _proRow(
+              'Zoom',
+              DjiRuler(
+                value: zoom,
+                min: minZoom,
+                max: maxZoom.clamp(minZoom, 10).toDouble(),
+                step: 0.1,
+                label: (v) => '${v.toStringAsFixed(1)}x  ·  ${_mm(v)}mm',
+                onChanged: _setZoom,
+              ),
+            ),
+            divider,
+            _proRow('Resolução',
+                DjiChoices<int>(values: const [0, 1, 2], selected: resIdx, label: (i) => _resNames[i], onSelect: _setRes)),
+            _proRow('Quadros por segundo',
+                DjiChoices<int>(values: const [24, 25, 30, 60], selected: fps, label: (f) => '$f', onSelect: _setFps)),
+            divider,
+            _proRow(
+              'Foco e exposição',
+              DjiChoices<bool>(
+                values: const [false, true],
+                selected: aeAfLocked,
+                label: (b) => b ? 'Travados' : 'Automáticos',
+                onSelect: (b) {
+                  if (b != aeAfLocked) _toggleLock();
+                },
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  static String _id(String s) => s;
+
+  Widget _modeTab(String t, bool sel, VoidCallback f) => GestureDetector(
+        onTap: f,
+        child: Container(
+          height: 38,
+          alignment: Alignment.center,
+          decoration: BoxDecoration(
+            color: sel ? Colors.white : Colors.black,
+            borderRadius: BorderRadius.only(
+              topLeft: Radius.circular(t == 'M' ? 8 : 0),
+              topRight: Radius.circular(t == 'M' ? 0 : 8),
+            ),
+          ),
+          child: Text(t,
+              style: TextStyle(
+                  fontSize: t == 'M' ? 18 : 13, fontWeight: FontWeight.w800, color: sel ? Colors.black : Colors.white)),
+        ),
+      );
 
   Widget _debugPanel() => Container(
         padding: const EdgeInsets.all(8),
@@ -947,85 +1134,57 @@ class _CameraScreenState extends State<CameraScreen> with WidgetsBindingObserver
                 shadows: [Shadow(blurRadius: 12, color: Colors.black54)])),
       );
 
-  Widget _histCard(double w) => InfoCard(
-        title: 'Histograma',
-        width: w,
-        child: SizedBox(
-          height: 40,
-          width: double.infinity,
-          child: CustomPaint(painter: HistogramPainter(hist)),
+  /// Ícones da coluna esquerda (ou da barra de cima no modo vertical).
+  List<Widget> _toolIcons() => [
+        DjiIcon(icon: Icons.tune, active: proOpen, onTap: () => setState(() => proOpen = !proOpen)),
+        DjiIcon(
+          icon: timerSec == 0 ? Icons.timer_off_outlined : Icons.timer_outlined,
+          tag: timerSec == 0 ? null : '$timerSec',
+          active: timerSec > 0,
+          onTap: _cycleTimer,
         ),
-      );
-
-  Widget _gimbalCard(double w) => InfoCard(
-        title: 'Gimbal',
-        width: w,
-        onTap: gimbal.connected ? null : gimbal.autoConnect,
-        child: Row(
-          children: [
-            Icon(Icons.control_camera,
-                color: gimbal.connected ? Colors.greenAccent : Colors.orangeAccent),
-            const SizedBox(width: 8),
-            Expanded(
-              child: Text(
-                gimbal.connected
-                    ? (gimbal.yaw != null ? 'Conectado  ${gimbal.yaw!.toStringAsFixed(0)}°' : 'Conectado')
-                    : gimbal.status,
-                style: TextStyle(fontSize: gimbal.connected ? 14 : 11, fontWeight: FontWeight.w600),
-                maxLines: 3,
-                overflow: TextOverflow.ellipsis,
-              ),
-            ),
-          ],
-        ),
-      );
-
-  Widget _trackCard(double w) {
-    final label = tracking ? '${trackTargetName(target)} · ${fastMove ? 'rápido' : 'suave'}' : 'Desligado';
-    return InfoCard(
-      title: 'Rastreio de IA',
-      width: w,
-      onTap: _openTrackSheet,
-      child: Row(
-        children: [
-          Icon(trackTargetIcon(target), color: tracking ? amarelo : Colors.white70),
-          const SizedBox(width: 8),
-          Expanded(
-            child: Text(label,
-                style: TextStyle(
-                    fontSize: 14, fontWeight: FontWeight.w600, color: tracking ? amarelo : Colors.white)),
-          ),
-        ],
-      ),
-    );
-  }
-
-  List<Widget> _controls() => [
-        SideIcon(
-          icon: Icons.crop_free,
+        DjiIcon(
+          icon: Icons.grid_on,
           active: showGrid,
           onTap: () {
             setState(() => showGrid = !showGrid);
             _savePrefs();
           },
         ),
-        SideIcon(icon: Icons.center_focus_weak, tag: aeAfLocked ? 'L' : 'A', active: aeAfLocked, onTap: _toggleLock),
-        SideIcon(icon: Icons.exposure, active: ev != 0, onTap: _evSheet),
-        RecButton(recording: recording, photo: photoMode, onTap: _shutter),
-        SideIcon(
-          icon: trackTargetIcon(target),
-          tag: tracking ? (fastMove ? 'R' : 'S') : null,
-          active: tracking,
-          onTap: _openTrackSheet,
-        ),
-        SideIcon(icon: Icons.flip_camera_android_outlined, onTap: _switchCamera),
+        DjiIcon(icon: Icons.center_focus_strong_outlined, tag: aeAfLocked ? 'L' : null, active: aeAfLocked, onTap: _toggleLock),
+        DjiIcon(icon: Icons.more_horiz, onTap: _openSettings),
       ];
 
-  List<Widget> _navItems() => [
-        NavItem(icon: Icons.videocam_outlined, label: 'Câmera', selected: true, onTap: () {}),
-        NavItem(icon: Icons.video_library_outlined, label: 'Mídias', onTap: _openMedia),
-        NavItem(icon: Icons.settings_outlined, label: 'Ajustes', onTap: _openSettings),
-      ];
+  Widget _trackButton() => DjiIcon(
+        icon: trackTargetIcon(target),
+        tag: tracking ? (fastMove ? 'E' : 'V') : 'off',
+        active: tracking,
+        onTap: _openTrackSheet,
+      );
+
+  Widget _galleryButton() => DjiIcon(icon: Icons.slideshow_outlined, onTap: _openMedia);
+
+  /// Camadas por cima da imagem (status, gravação, leitura, painel).
+  Widget _overlay({required bool portrait}) {
+    return Stack(
+      fit: StackFit.expand,
+      children: [
+        _preview(),
+        Positioned(top: 8, right: 8, child: _statusBar()),
+        if (recording) Positioned(top: 8, left: 0, right: 0, child: Center(child: _recBadge())),
+        if (showDebug && !proOpen) Positioned(left: 8, top: portrait ? 44 : 44, child: _debugPanel()),
+        if (countdown != null) _countdown(),
+        Positioned(bottom: 8, left: 0, right: 0, child: Center(child: _readout())),
+        if (proOpen)
+          Positioned(
+            left: 8,
+            top: 8,
+            bottom: portrait ? null : 8,
+            child: _proPanel(portrait ? 300 : 250),
+          ),
+      ],
+    );
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -1036,127 +1195,77 @@ class _CameraScreenState extends State<CameraScreen> with WidgetsBindingObserver
     );
   }
 
-  /// Horizontal (estilo Blackmagic): imagem à esquerda, controles e menu à direita.
+  /// Horizontal: ferramentas à esquerda, imagem no meio, disparo e modos à direita.
   Widget _buildLandscape() {
     return Row(
       children: [
-        Expanded(
-          child: Stack(
-            fit: StackFit.expand,
-            children: [
-              _preview(),
-              Positioned(
-                left: 8,
-                right: 8,
-                top: 6,
-                child: Row(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    ..._statsLeft(),
-                    Expanded(child: Center(child: _timecodeText(36))),
-                    ..._statsRight(),
-                  ],
-                ),
-              ),
-              if (showDebug) Positioned(left: 12, top: 70, child: _debugPanel()),
-              if (countdown != null) _countdown(),
-              Positioned(
-                left: 10,
-                right: 10,
-                bottom: 10,
-                child: Row(
-                  crossAxisAlignment: CrossAxisAlignment.end,
-                  children: [
-                    _histCard(190),
-                    const Spacer(),
-                    _gimbalCard(170),
-                    const Spacer(),
-                    _trackCard(190),
-                  ],
-                ),
-              ),
-            ],
+        SafeArea(
+          right: false,
+          child: SizedBox(
+            width: 64,
+            child: Column(mainAxisAlignment: MainAxisAlignment.spaceEvenly, children: _toolIcons()),
           ),
         ),
-        Container(
-          width: 96,
-          color: Colors.black,
-          child: SafeArea(
-            left: false,
-            child: Column(mainAxisAlignment: MainAxisAlignment.spaceEvenly, children: _controls()),
-          ),
-        ),
-        Container(
-          width: 100,
-          color: painel,
-          child: SafeArea(
-            left: false,
-            child: Column(mainAxisAlignment: MainAxisAlignment.spaceEvenly, children: _navItems()),
+        Expanded(child: _overlay(portrait: false)),
+        SafeArea(
+          left: false,
+          child: SizedBox(
+            width: 124,
+            child: Column(
+              children: [
+                const SizedBox(height: 6),
+                DjiIcon(icon: Icons.flip_camera_ios_outlined, onTap: _switchCamera),
+                const Spacer(),
+                Row(
+                  mainAxisAlignment: MainAxisAlignment.center,
+                  children: [
+                    DjiShutter(photo: photoMode, recording: recording, onTap: _shutter),
+                    DjiModes(modes: const ['Foto', 'Vídeo'], selected: photoMode ? 0 : 1, onSelect: _setMode),
+                  ],
+                ),
+                const SizedBox(height: 10),
+                _trackButton(),
+                const Spacer(),
+                _galleryButton(),
+                const SizedBox(height: 6),
+              ],
+            ),
           ),
         ),
       ],
     );
   }
 
-  /// Vertical (Reels/TikTok): parâmetros em cima, imagem no meio, controles embaixo.
+  /// Vertical (Reels/TikTok): ferramentas em cima, imagem no meio, disparo embaixo.
   Widget _buildPortrait() {
     return Column(
       children: [
-        Container(
-          color: Colors.black,
-          child: SafeArea(
-            bottom: false,
-            child: Column(
+        SafeArea(
+          bottom: false,
+          child: Row(mainAxisAlignment: MainAxisAlignment.spaceEvenly, children: _toolIcons()),
+        ),
+        Expanded(child: _overlay(portrait: true)),
+        const SizedBox(height: 6),
+        DjiModes(
+          modes: const ['Foto', 'Vídeo'],
+          selected: photoMode ? 0 : 1,
+          onSelect: _setMode,
+          axis: Axis.horizontal,
+        ),
+        SafeArea(
+          top: false,
+          child: Padding(
+            padding: const EdgeInsets.only(bottom: 10, top: 4),
+            child: Row(
+              mainAxisAlignment: MainAxisAlignment.spaceEvenly,
               children: [
-                SingleChildScrollView(
-                  scrollDirection: Axis.horizontal,
-                  padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 4),
-                  child: Row(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [..._statsLeft(), ..._statsRight()],
-                  ),
-                ),
-                Padding(
-                  padding: const EdgeInsets.only(bottom: 4),
-                  child: _timecodeText(30),
-                ),
+                _galleryButton(),
+                _trackButton(),
+                DjiShutter(photo: photoMode, recording: recording, onTap: _shutter),
+                DjiIcon(icon: Icons.flip_camera_ios_outlined, onTap: _switchCamera),
+                const SizedBox(width: 56),
               ],
             ),
-          ),
-        ),
-        Expanded(
-          child: Stack(
-            fit: StackFit.expand,
-            children: [
-              _preview(),
-              if (showDebug) Positioned(left: 8, top: 8, child: _debugPanel()),
-              if (countdown != null) _countdown(),
-              Positioned(
-                left: 8,
-                right: 8,
-                bottom: 8,
-                child: Row(
-                  crossAxisAlignment: CrossAxisAlignment.end,
-                  children: [
-                    Expanded(child: _gimbalCard(double.infinity)),
-                    const SizedBox(width: 8),
-                    Expanded(child: _trackCard(double.infinity)),
-                  ],
-                ),
-              ),
-            ],
-          ),
-        ),
-        Container(
-          color: Colors.black,
-          padding: const EdgeInsets.symmetric(vertical: 6),
-          child: Row(mainAxisAlignment: MainAxisAlignment.spaceEvenly, children: _controls()),
-        ),
-        Container(
-          color: painel,
-          child: SafeArea(
-            top: false,
-            child: Row(mainAxisAlignment: MainAxisAlignment.spaceEvenly, children: _navItems()),
           ),
         ),
       ],
