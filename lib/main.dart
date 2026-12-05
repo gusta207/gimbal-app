@@ -19,7 +19,11 @@ import 'widgets.dart';
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
-  await SystemChrome.setPreferredOrientations([DeviceOrientation.landscapeLeft]);
+  await SystemChrome.setPreferredOrientations([
+    DeviceOrientation.landscapeLeft,
+    DeviceOrientation.landscapeRight,
+    DeviceOrientation.portraitUp,
+  ]);
   SystemChrome.setEnabledSystemUIMode(SystemUiMode.immersiveSticky);
   runApp(const GimbalApp());
 }
@@ -112,7 +116,7 @@ class _CameraScreenState extends State<CameraScreen> with WidgetsBindingObserver
 
   // diagnóstico
   bool showDebug = true;
-  int? rotFixed; // rotação que funcionou (graus)
+  int? rotOffset; // correção de rotação que funcionou (graus)
   int rotTry = 0; // índice da rotação em teste
   int emptyFrames = 0;
   int framesIn = 0, detections = 0;
@@ -233,7 +237,6 @@ class _CameraScreenState extends State<CameraScreen> with WidgetsBindingObserver
       _toast('$fps fps não suportado em ${_resNames[resIdx]}; usando o padrão');
     }
     try {
-      await c.lockCaptureOrientation(DeviceOrientation.landscapeLeft);
       minZoom = await c.getMinZoomLevel();
       maxZoom = await c.getMaxZoomLevel();
       zoom = 1.0.clamp(minZoom, maxZoom).toDouble();
@@ -256,7 +259,7 @@ class _CameraScreenState extends State<CameraScreen> with WidgetsBindingObserver
     HapticFeedback.selectionClick();
     camIdx = (camIdx + 1) % cams.length;
     _clearTrack();
-    rotFixed = null;
+    rotOffset = null;
     rotTry = 0;
     await _startCamera();
   }
@@ -394,18 +397,27 @@ class _CameraScreenState extends State<CameraScreen> with WidgetsBindingObserver
     if (mounted) setState(() => hist = [for (final b in bins) b / mx]);
   }
 
+  /// Quanto o celular está girado agora (0 em pé, 90/270 deitado).
+  int _deviceDeg() {
+    final o = ctrl?.value.deviceOrientation ?? DeviceOrientation.portraitUp;
+    return switch (o) {
+      DeviceOrientation.portraitUp => 0,
+      DeviceOrientation.landscapeLeft => 90,
+      DeviceOrientation.portraitDown => 180,
+      DeviceOrientation.landscapeRight => 270,
+    };
+  }
+
   int _rotGuess() {
     final s = cams[camIdx].sensorOrientation;
-    // aparelho travado em paisagem (girado 90°)
-    return _isFront ? (s + 90) % 360 : (s - 90 + 360) % 360;
+    final d = _deviceDeg();
+    return _isFront ? (s + d) % 360 : (s - d + 360) % 360;
   }
 
   /// Rotação usada pela IA. Se não achar nada por um tempo, testa as outras sozinha.
   int _rotDeg() {
-    if (rotFixed != null) return rotFixed!;
-    final g = _rotGuess();
-    final opts = [g, (g + 90) % 360, (g + 270) % 360, (g + 180) % 360];
-    return opts[rotTry % 4];
+    final off = rotOffset ?? const [0, 90, 270, 180][rotTry % 4];
+    return (_rotGuess() + off) % 360;
   }
 
   /// Converte YUV de 3 planos em NV21 (o formato que a IA do Android espera).
@@ -531,8 +543,8 @@ class _CameraScreenState extends State<CameraScreen> with WidgetsBindingObserver
     if (main != null) {
       detections++;
       emptyFrames = 0;
-      rotFixed ??= deg; // achou: guarda essa rotação
-    } else if (rotFixed == null) {
+      rotOffset ??= (deg - _rotGuess() + 360) % 360; // achou: guarda a correção
+    } else if (rotOffset == null) {
       emptyFrames++;
       if (emptyFrames > 12) {
         emptyFrames = 0;
@@ -851,246 +863,303 @@ class _CameraScreenState extends State<CameraScreen> with WidgetsBindingObserver
 
   // ---------------- Tela ----------------
 
+  Widget _preview() {
+    final c = ctrl;
+    if (c == null || !c.value.isInitialized) {
+      return const Center(child: CircularProgressIndicator(color: azulBm));
+    }
+    return Center(
+      child: CameraPreview(
+        c,
+        child: LayoutBuilder(
+          builder: (ctx, box) => GestureDetector(
+            behavior: HitTestBehavior.opaque,
+            onTapUp: (d) => _onPreviewTap(d, box.biggest),
+            child: CustomPaint(
+              size: box.biggest,
+              painter: OverlayPainter(
+                box: tracking ? mainBox : null,
+                others: tracking ? otherBoxes : const [],
+                imageSize: imgSize,
+                mirror: _isFront,
+                grid: showGrid,
+                focus: focusPt,
+                locked: aeAfLocked,
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _timecodeText(double size) => FittedBox(
+        fit: BoxFit.scaleDown,
+        child: Text(
+          _timecode(),
+          style: TextStyle(
+            fontSize: size,
+            fontWeight: FontWeight.w500,
+            color: recording ? Colors.redAccent : Colors.white,
+            fontFeatures: const [FontFeature.tabularFigures()],
+            shadows: const [Shadow(blurRadius: 6, color: Colors.black87)],
+          ),
+        ),
+      );
+
+  List<Widget> _statsLeft() => [
+        TopStat(label: 'LENTE', value: '${_mm(zoom)}mm', onTap: _pickZoom),
+        TopStat(label: 'FPS', value: '$fps', onTap: _pickFps),
+        const TopStat(label: 'OBTUR.', value: 'AUTO', dim: true),
+        TopStat(label: 'EXP', value: '${ev >= 0 ? '+' : ''}${ev.toStringAsFixed(1)}', onTap: _evSheet),
+      ];
+
+  List<Widget> _statsRight() => [
+        const TopStat(label: 'ISO', value: 'AUTO', dim: true),
+        const TopStat(label: 'WB', value: 'AUTO', dim: true),
+        TopStat(label: 'TIMER', value: timerSec == 0 ? '—' : '${timerSec}s', onTap: _pickTimer),
+        const SizedBox(width: 6),
+        Padding(
+          padding: const EdgeInsets.only(top: 4),
+          child: ResBadge(res: _resNames[resIdx], onTap: _pickRes),
+        ),
+      ];
+
+  Widget _debugPanel() => Container(
+        padding: const EdgeInsets.all(8),
+        color: Colors.black54,
+        child: Text(
+          'Imagem: $camInfo\n'
+          'Quadros analisados: $framesIn   achados: $detections\n'
+          'Rotação IA: ${_rotDeg()}° ${rotOffset != null ? '(ok)' : '(testando)'}\n'
+          'Gimbal: ${gimbal.connected ? 'conectado' : 'desconectado'}  '
+          'envio pan $lastPan  tilt $lastTilt\n'
+          'Rastreio: ${trackTargetName(target)}',
+          style: const TextStyle(fontSize: 11, fontFamily: 'monospace', color: Colors.greenAccent),
+        ),
+      );
+
+  Widget _countdown() => Center(
+        child: Text('$countdown',
+            style: const TextStyle(
+                fontSize: 130,
+                fontWeight: FontWeight.w300,
+                shadows: [Shadow(blurRadius: 12, color: Colors.black54)])),
+      );
+
+  Widget _histCard(double w) => InfoCard(
+        title: 'Histograma',
+        width: w,
+        child: SizedBox(
+          height: 40,
+          width: double.infinity,
+          child: CustomPaint(painter: HistogramPainter(hist)),
+        ),
+      );
+
+  Widget _gimbalCard(double w) => InfoCard(
+        title: 'Gimbal',
+        width: w,
+        onTap: gimbal.connected ? null : gimbal.autoConnect,
+        child: Row(
+          children: [
+            Icon(Icons.control_camera,
+                color: gimbal.connected ? Colors.greenAccent : Colors.orangeAccent),
+            const SizedBox(width: 8),
+            Expanded(
+              child: Text(
+                gimbal.connected
+                    ? (gimbal.yaw != null ? 'Conectado  ${gimbal.yaw!.toStringAsFixed(0)}°' : 'Conectado')
+                    : gimbal.status,
+                style: TextStyle(fontSize: gimbal.connected ? 14 : 11, fontWeight: FontWeight.w600),
+                maxLines: 3,
+                overflow: TextOverflow.ellipsis,
+              ),
+            ),
+          ],
+        ),
+      );
+
+  Widget _trackCard(double w) {
+    final label = tracking ? '${trackTargetName(target)} · ${fastMove ? 'rápido' : 'suave'}' : 'Desligado';
+    return InfoCard(
+      title: 'Rastreio de IA',
+      width: w,
+      onTap: _openTrackSheet,
+      child: Row(
+        children: [
+          Icon(trackTargetIcon(target), color: tracking ? amarelo : Colors.white70),
+          const SizedBox(width: 8),
+          Expanded(
+            child: Text(label,
+                style: TextStyle(
+                    fontSize: 14, fontWeight: FontWeight.w600, color: tracking ? amarelo : Colors.white)),
+          ),
+        ],
+      ),
+    );
+  }
+
+  List<Widget> _controls() => [
+        SideIcon(
+          icon: Icons.crop_free,
+          active: showGrid,
+          onTap: () {
+            setState(() => showGrid = !showGrid);
+            _savePrefs();
+          },
+        ),
+        SideIcon(icon: Icons.center_focus_weak, tag: aeAfLocked ? 'L' : 'A', active: aeAfLocked, onTap: _toggleLock),
+        SideIcon(icon: Icons.exposure, active: ev != 0, onTap: _evSheet),
+        RecButton(recording: recording, photo: photoMode, onTap: _shutter),
+        SideIcon(
+          icon: trackTargetIcon(target),
+          tag: tracking ? (fastMove ? 'R' : 'S') : null,
+          active: tracking,
+          onTap: _openTrackSheet,
+        ),
+        SideIcon(icon: Icons.flip_camera_android_outlined, onTap: _switchCamera),
+      ];
+
+  List<Widget> _navItems() => [
+        NavItem(icon: Icons.videocam_outlined, label: 'Câmera', selected: true, onTap: () {}),
+        NavItem(icon: Icons.video_library_outlined, label: 'Mídias', onTap: _openMedia),
+        NavItem(icon: Icons.settings_outlined, label: 'Ajustes', onTap: _openSettings),
+      ];
+
   @override
   Widget build(BuildContext context) {
-    final c = ctrl;
-    final trackLabel = tracking
-        ? '${trackTargetName(target)} · ${fastMove ? 'rápido' : 'suave'}'
-        : 'Desligado';
-
+    final landscape = MediaQuery.of(context).orientation == Orientation.landscape;
     return Scaffold(
       backgroundColor: Colors.black,
-      body: Row(
-        children: [
-          // -------- Área da imagem --------
-          Expanded(
-            child: Stack(
-              fit: StackFit.expand,
-              children: [
-                Center(
-                  child: (c == null || !c.value.isInitialized)
-                      ? const CircularProgressIndicator(color: azulBm)
-                      : CameraPreview(
-                          c,
-                          child: LayoutBuilder(
-                            builder: (ctx, box) => GestureDetector(
-                              behavior: HitTestBehavior.opaque,
-                              onTapUp: (d) => _onPreviewTap(d, box.biggest),
-                              child: CustomPaint(
-                                size: box.biggest,
-                                painter: OverlayPainter(
-                                  box: tracking ? mainBox : null,
-                                  others: tracking ? otherBoxes : const [],
-                                  imageSize: imgSize,
-                                  mirror: _isFront,
-                                  grid: showGrid,
-                                  focus: focusPt,
-                                  locked: aeAfLocked,
-                                ),
-                              ),
-                            ),
-                          ),
-                        ),
-                ),
+      body: landscape ? _buildLandscape() : _buildPortrait(),
+    );
+  }
 
-                // Topo: parâmetros + timecode
-                Positioned(
-                  left: 8,
-                  right: 8,
-                  top: 6,
+  /// Horizontal (estilo Blackmagic): imagem à esquerda, controles e menu à direita.
+  Widget _buildLandscape() {
+    return Row(
+      children: [
+        Expanded(
+          child: Stack(
+            fit: StackFit.expand,
+            children: [
+              _preview(),
+              Positioned(
+                left: 8,
+                right: 8,
+                top: 6,
+                child: Row(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    ..._statsLeft(),
+                    Expanded(child: Center(child: _timecodeText(36))),
+                    ..._statsRight(),
+                  ],
+                ),
+              ),
+              if (showDebug) Positioned(left: 12, top: 70, child: _debugPanel()),
+              if (countdown != null) _countdown(),
+              Positioned(
+                left: 10,
+                right: 10,
+                bottom: 10,
+                child: Row(
+                  crossAxisAlignment: CrossAxisAlignment.end,
+                  children: [
+                    _histCard(190),
+                    const Spacer(),
+                    _gimbalCard(170),
+                    const Spacer(),
+                    _trackCard(190),
+                  ],
+                ),
+              ),
+            ],
+          ),
+        ),
+        Container(
+          width: 96,
+          color: Colors.black,
+          child: SafeArea(
+            left: false,
+            child: Column(mainAxisAlignment: MainAxisAlignment.spaceEvenly, children: _controls()),
+          ),
+        ),
+        Container(
+          width: 100,
+          color: painel,
+          child: SafeArea(
+            left: false,
+            child: Column(mainAxisAlignment: MainAxisAlignment.spaceEvenly, children: _navItems()),
+          ),
+        ),
+      ],
+    );
+  }
+
+  /// Vertical (Reels/TikTok): parâmetros em cima, imagem no meio, controles embaixo.
+  Widget _buildPortrait() {
+    return Column(
+      children: [
+        Container(
+          color: Colors.black,
+          child: SafeArea(
+            bottom: false,
+            child: Column(
+              children: [
+                SingleChildScrollView(
+                  scrollDirection: Axis.horizontal,
+                  padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 4),
                   child: Row(
                     crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      TopStat(label: 'LENTE', value: '${_mm(zoom)}mm', onTap: _pickZoom),
-                      TopStat(label: 'FPS', value: '$fps', onTap: _pickFps),
-                      const TopStat(label: 'OBTUR.', value: 'AUTO', dim: true),
-                      TopStat(
-                          label: 'EXP',
-                          value: '${ev >= 0 ? '+' : ''}${ev.toStringAsFixed(1)}',
-                          onTap: _evSheet),
-                      Expanded(
-                        child: Center(
-                          child: FittedBox(
-                            fit: BoxFit.scaleDown,
-                            child: Text(
-                            _timecode(),
-                            style: TextStyle(
-                              fontSize: 36,
-                              fontWeight: FontWeight.w500,
-                              color: recording ? Colors.redAccent : Colors.white,
-                              fontFeatures: const [FontFeature.tabularFigures()],
-                              shadows: const [Shadow(blurRadius: 6, color: Colors.black87)],
-                            ),
-                          ),
-                          ),
-                        ),
-                      ),
-                      const TopStat(label: 'ISO', value: 'AUTO', dim: true),
-                      const TopStat(label: 'WB', value: 'AUTO', dim: true),
-                      TopStat(
-                          label: 'TIMER',
-                          value: timerSec == 0 ? '—' : '${timerSec}s',
-                          onTap: _pickTimer),
-                      const SizedBox(width: 6),
-                      Padding(
-                        padding: const EdgeInsets.only(top: 4),
-                        child: ResBadge(res: _resNames[resIdx], onTap: _pickRes),
-                      ),
-                    ],
+                    children: [..._statsLeft(), ..._statsRight()],
                   ),
                 ),
-
-                if (showDebug)
-                  Positioned(
-                    left: 12,
-                    top: 70,
-                    child: Container(
-                      padding: const EdgeInsets.all(8),
-                      color: Colors.black54,
-                      child: Text(
-                        'Imagem: $camInfo\n'
-                        'Quadros analisados: $framesIn   achados: $detections\n'
-                        'Rotação IA: ${_rotDeg()}° ${rotFixed != null ? '(travada)' : '(testando)'}\n'
-                        'Gimbal: ${gimbal.connected ? 'conectado' : 'desconectado'}  '
-                        'envio pan $lastPan  tilt $lastTilt\n'
-                        'Rastreio: ${trackTargetName(target)}',
-                        style: const TextStyle(fontSize: 11, fontFamily: 'monospace', color: Colors.greenAccent),
-                      ),
-                    ),
-                  ),
-
-                if (countdown != null)
-                  Center(
-                    child: Text('$countdown',
-                        style: const TextStyle(
-                            fontSize: 130,
-                            fontWeight: FontWeight.w300,
-                            shadows: [Shadow(blurRadius: 12, color: Colors.black54)])),
-                  ),
-
-                // Base: histograma, gimbal, seguir
-                Positioned(
-                  left: 10,
-                  right: 10,
-                  bottom: 10,
-                  child: Row(
-                    crossAxisAlignment: CrossAxisAlignment.end,
-                    children: [
-                      InfoCard(
-                        title: 'Histograma',
-                        child: SizedBox(
-                          height: 46,
-                          width: double.infinity,
-                          child: CustomPaint(painter: HistogramPainter(hist)),
-                        ),
-                      ),
-                      const Spacer(),
-                      InfoCard(
-                        title: 'Gimbal',
-                        width: 170,
-                        onTap: gimbal.connected ? null : gimbal.autoConnect,
-                        child: Row(
-                          children: [
-                            Icon(Icons.control_camera,
-                                color: gimbal.connected ? Colors.greenAccent : Colors.orangeAccent),
-                            const SizedBox(width: 8),
-                            Expanded(
-                              child: Text(
-                                gimbal.connected
-                                    ? (gimbal.yaw != null
-                                        ? 'Conectado  ${gimbal.yaw!.toStringAsFixed(0)}°'
-                                        : 'Conectado')
-                                    : gimbal.status,
-                                style: TextStyle(
-                                    fontSize: gimbal.connected ? 14 : 11, fontWeight: FontWeight.w600),
-                                maxLines: 3,
-                                overflow: TextOverflow.ellipsis,
-                              ),
-                            ),
-                          ],
-                        ),
-                      ),
-                      const Spacer(),
-                      InfoCard(
-                        title: 'Rastreio de IA',
-                        width: 190,
-                        onTap: _openTrackSheet,
-                        child: Row(
-                          children: [
-                            Icon(trackTargetIcon(target), color: tracking ? amarelo : Colors.white70),
-                            const SizedBox(width: 8),
-                            Expanded(
-                              child: Text(trackLabel,
-                                  style: TextStyle(
-                                      fontSize: 14,
-                                      fontWeight: FontWeight.w600,
-                                      color: tracking ? amarelo : Colors.white)),
-                            ),
-                          ],
-                        ),
-                      ),
-                    ],
-                  ),
+                Padding(
+                  padding: const EdgeInsets.only(bottom: 4),
+                  child: _timecodeText(30),
                 ),
               ],
             ),
           ),
-
-          // -------- Coluna de controles --------
-          Container(
-            width: 96,
-            color: Colors.black,
-            child: SafeArea(
-              left: false,
-              child: Column(
-                mainAxisAlignment: MainAxisAlignment.spaceEvenly,
-                children: [
-                  SideIcon(
-                    icon: Icons.crop_free,
-                    active: showGrid,
-                    onTap: () {
-                      setState(() => showGrid = !showGrid);
-                      _savePrefs();
-                    },
-                  ),
-                  SideIcon(
-                    icon: Icons.center_focus_weak,
-                    tag: aeAfLocked ? 'L' : 'A',
-                    active: aeAfLocked,
-                    onTap: _toggleLock,
-                  ),
-                  SideIcon(icon: Icons.exposure, active: ev != 0, onTap: _evSheet),
-                  RecButton(recording: recording, photo: photoMode, onTap: _shutter),
-                  SideIcon(
-                    icon: trackTargetIcon(target),
-                    tag: tracking ? (fastMove ? 'R' : 'S') : null,
-                    active: tracking,
-                    onTap: _openTrackSheet,
-                  ),
-                  SideIcon(icon: Icons.flip_camera_android_outlined, onTap: _switchCamera),
-                ],
+        ),
+        Expanded(
+          child: Stack(
+            fit: StackFit.expand,
+            children: [
+              _preview(),
+              if (showDebug) Positioned(left: 8, top: 8, child: _debugPanel()),
+              if (countdown != null) _countdown(),
+              Positioned(
+                left: 8,
+                right: 8,
+                bottom: 8,
+                child: Row(
+                  crossAxisAlignment: CrossAxisAlignment.end,
+                  children: [
+                    Expanded(child: _gimbalCard(double.infinity)),
+                    const SizedBox(width: 8),
+                    Expanded(child: _trackCard(double.infinity)),
+                  ],
+                ),
               ),
-            ),
+            ],
           ),
-
-          // -------- Navegação --------
-          Container(
-            width: 100,
-            color: painel,
-            child: SafeArea(
-              left: false,
-              child: Column(
-                mainAxisAlignment: MainAxisAlignment.spaceEvenly,
-                children: [
-                  NavItem(icon: Icons.videocam_outlined, label: 'Câmera', selected: true, onTap: () {}),
-                  NavItem(icon: Icons.video_library_outlined, label: 'Mídias', onTap: _openMedia),
-                  NavItem(icon: Icons.settings_outlined, label: 'Ajustes', onTap: _openSettings),
-                ],
-              ),
-            ),
+        ),
+        Container(
+          color: Colors.black,
+          padding: const EdgeInsets.symmetric(vertical: 6),
+          child: Row(mainAxisAlignment: MainAxisAlignment.spaceEvenly, children: _controls()),
+        ),
+        Container(
+          color: painel,
+          child: SafeArea(
+            top: false,
+            child: Row(mainAxisAlignment: MainAxisAlignment.spaceEvenly, children: _navItems()),
           ),
-        ],
-      ),
+        ),
+      ],
     );
   }
 }
