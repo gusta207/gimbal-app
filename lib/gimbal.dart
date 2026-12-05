@@ -61,6 +61,33 @@ class Gimbal extends ChangeNotifier {
       final prefs = await SharedPreferences.getInstance();
       final saved = prefs.getString('gimbal_id');
 
+      // 1) Gimbal já conectado ou pareado com o celular (ex.: pareado como "teclado"
+      //    pro botão de gravar). Nesse estado ele não aparece na busca normal.
+      _set('Procurando nos aparelhos pareados...');
+      final known = <BluetoothDevice>[];
+      try {
+        known.addAll(await FlutterBluePlus.systemDevices([Guid('0000ffe0-0000-1000-8000-00805f9b34fb')]));
+      } catch (_) {}
+      try {
+        known.addAll(await FlutterBluePlus.bondedDevices);
+      } catch (_) {}
+      for (final d in known) {
+        final n = d.platformName;
+        if (d.remoteId.str == saved || n.toUpperCase().contains('M01')) {
+          try {
+            await _connect(d, n.isEmpty ? d.remoteId.str : n);
+            if (connected) {
+              await prefs.setString('gimbal_id', d.remoteId.str);
+              return;
+            }
+          } catch (e) {
+            _set('Pareado, mas falhou: $e');
+          }
+        }
+      }
+
+      // 2) Busca normal pelos anúncios Bluetooth
+      _set('Procurando gimbal...');
       BluetoothDevice? found;
       String foundName = '';
       final sub = FlutterBluePlus.onScanResults.listen((results) {
@@ -71,7 +98,7 @@ class Gimbal extends ChangeNotifier {
           final hasSvc =
               r.advertisementData.serviceUuids.any((g) => _is(g, 'ffe0'));
           final match = r.device.remoteId.str == saved ||
-              n.toUpperCase().startsWith('M01') ||
+              n.toUpperCase().contains('M01') ||
               hasSvc;
           if (match && found == null) {
             found = r.device;
@@ -88,7 +115,7 @@ class Gimbal extends ChangeNotifier {
       await sub.cancel();
 
       if (found == null) {
-        _set('Gimbal não encontrado. Ligue o gimbal e toque em Conectar.');
+        _set('Não achei o gimbal (pareados: ${known.length}). Ligue-o e toque aqui.');
         return;
       }
       await _connect(found!, foundName);
@@ -103,8 +130,22 @@ class Gimbal extends ChangeNotifier {
   Future<void> _connect(BluetoothDevice d, String n) async {
     _set('Conectando em $n...');
     name = n;
-    usePrefix = !n.toUpperCase().startsWith('M01');
-    await d.connect(timeout: const Duration(seconds: 15), autoConnect: false);
+    // M01 usa o pacote puro. Só usa o prefixo se o nome for conhecido e não for M01.
+    usePrefix = n.isNotEmpty && !n.contains(':') && !n.toUpperCase().contains('M01');
+    // mtu: null = não pede pacote maior (alguns gimbais derrubam a conexão)
+    Object? last;
+    for (var i = 0; i < 3; i++) {
+      try {
+        await d.connect(timeout: const Duration(seconds: 12), autoConnect: false, mtu: null);
+        last = null;
+        break;
+      } catch (e) {
+        last = e;
+        _set('Tentativa ${i + 2} de conexão...');
+        await Future.delayed(const Duration(milliseconds: 800));
+      }
+    }
+    if (last != null) throw last;
     device = d;
 
     final services = await d.discoverServices();
