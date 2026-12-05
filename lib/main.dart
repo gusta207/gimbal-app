@@ -138,7 +138,7 @@ class _CameraScreenState extends State<CameraScreen> with WidgetsBindingObserver
   bool _starting = false; // câmera sendo aberta
   bool _loggedFormat = false;
   int _lastDeviceDeg = -1;
-  int _secFrames = 0, _secHits = 0;
+  int _secFrames = 0, _secHits = 0, _latSum = 0, _latN = 0;
   DateTime _lastSummary = DateTime.now();
   DateTime _lastKey = DateTime.fromMillisecondsSinceEpoch(0);
   DateTime lastTick = DateTime.now();
@@ -373,7 +373,7 @@ class _CameraScreenState extends State<CameraScreen> with WidgetsBindingObserver
   void _onImage(CameraImage img) {
     if (busy || !tracking) return;
     busy = true;
-    _detect(img).catchError((Object e, StackTrace st) {
+    _detect(img, DateTime.now()).catchError((Object e, StackTrace st) {
       AppLog.throttled('detErr', const Duration(seconds: 5), 'ERRO',
           'IA: $e\n${st.toString().split('\n').take(3).join('\n')}');
     }).whenComplete(() => busy = false);
@@ -432,7 +432,7 @@ class _CameraScreenState extends State<CameraScreen> with WidgetsBindingObserver
     return out;
   }
 
-  Future<void> _detect(CameraImage img) async {
+  Future<void> _detect(CameraImage img, DateTime frameTime) async {
     framesIn++;
     camInfo = '${img.width}x${img.height} fmt ${img.format.raw} planos ${img.planes.length}';
     _secFrames++;
@@ -551,7 +551,9 @@ class _CameraScreenState extends State<CameraScreen> with WidgetsBindingObserver
     }
     if (main != null) {
       final c = center ?? main.center;
-      tracker.onFace((c.dx / upright.width) * 2 - 1, (c.dy / upright.height) * 2 - 1);
+      tracker.onFace((c.dx / upright.width) * 2 - 1, (c.dy / upright.height) * 2 - 1, frameTime: frameTime);
+      _latSum += DateTime.now().difference(frameTime).inMilliseconds;
+      _latN++;
     }
     setState(() {
       mainBox = main;
@@ -659,10 +661,15 @@ class _CameraScreenState extends State<CameraScreen> with WidgetsBindingObserver
               'quadros ${(_secFrames / s).toStringAsFixed(1)}/s achados ${(_secHits / s).toStringAsFixed(1)}/s '
               'erro x ${tracker.ex.toStringAsFixed(2)} y ${tracker.ey.toStringAsFixed(2)} '
               'vel ${tracker.vx.toStringAsFixed(2)}/${tracker.vy.toStringAsFixed(2)} '
-              'pan $lastPan tilt $lastTilt enviados ${gimbal.sent} recebidos ${gimbal.received}');
+              'pan $lastPan tilt $lastTilt atraso IA ${_latN == 0 ? '-' : '${_latSum ~/ _latN}ms'} '
+              'G ${tracker.gx.toStringAsFixed(2)}/${tracker.gy.toStringAsFixed(2)} '
+              '${tracker.settled ? 'centralizado' : 'corrigindo'} '
+              'enviados ${gimbal.sent} recebidos ${gimbal.received}');
     }
     _secFrames = 0;
     _secHits = 0;
+    _latSum = 0;
+    _latN = 0;
   }
 
   void _setTarget(TrackTarget tg, bool fast) {
