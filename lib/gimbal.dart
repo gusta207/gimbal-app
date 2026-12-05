@@ -4,6 +4,8 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter_blue_plus/flutter_blue_plus.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
+import 'log.dart';
+
 /// Conexão Bluetooth com o gimbal (protocolo do app Gimbal Show / Honji).
 /// Serviço ffe0, escrita em ffe1, notificações em ffe2.
 /// Comando de velocidade: 48 06 01 PAN TILT CHK  (128 = parado).
@@ -32,7 +34,10 @@ class Gimbal extends ChangeNotifier {
   static bool _is(Guid g, String short) =>
       g.toString().toLowerCase().contains(short);
 
+  int sent = 0, received = 0; // contadores para o log
+
   void _set(String s) {
+    if (s != status) AppLog.add('GIMBAL', s);
     status = s;
     notifyListeners();
   }
@@ -87,6 +92,8 @@ class Gimbal extends ChangeNotifier {
       try {
         known.addAll(await FlutterBluePlus.bondedDevices);
       } catch (_) {}
+      AppLog.add('GIMBAL', 'Salvo: ${saved ?? '-'} | pareados/conectados: '
+          '${known.map((d) => '${d.platformName.isEmpty ? '?' : d.platformName}(${d.remoteId.str})').join(', ')}');
       for (final d in known) {
         final n = d.platformName;
         if (d.remoteId.str == saved || n.toUpperCase().contains('M01')) {
@@ -106,11 +113,13 @@ class Gimbal extends ChangeNotifier {
       _set('Procurando gimbal...');
       BluetoothDevice? found;
       String foundName = '';
+      final seen = <String>{};
       final sub = FlutterBluePlus.onScanResults.listen((results) {
         for (final r in results) {
           final n = r.advertisementData.advName.isNotEmpty
               ? r.advertisementData.advName
               : r.device.platformName;
+          if (seen.length < 25) seen.add('${n.isEmpty ? '?' : n}(${r.device.remoteId.str},${r.rssi}dBm)');
           final hasSvc =
               r.advertisementData.serviceUuids.any((g) => _is(g, 'ffe0'));
           final match = r.device.remoteId.str == saved ||
@@ -134,6 +143,7 @@ class Gimbal extends ChangeNotifier {
       }
       await FlutterBluePlus.stopScan();
       await sub.cancel();
+      AppLog.add('GIMBAL', 'Busca viu ${seen.length}: ${seen.join(', ')}');
 
       if (found == null) {
         _set('Não achei o gimbal (pareados: ${known.length}). Ligue-o e toque aqui.');
@@ -141,7 +151,8 @@ class Gimbal extends ChangeNotifier {
       }
       await _connect(found!, foundName);
       if (connected) await prefs.setString('gimbal_id', found!.remoteId.str);
-    } catch (e) {
+    } catch (e, st) {
+      AppLog.add('ERRO', 'autoConnect: $e\n${st.toString().split('\n').take(4).join('\n')}');
       _set('Erro ao conectar: $e');
     } finally {
       _connecting = false;
@@ -163,6 +174,7 @@ class Gimbal extends ChangeNotifier {
         break;
       } catch (e) {
         last = e;
+        AppLog.add('GIMBAL', 'Falha na conexão ${i + 1}: $e');
         _set('Tentativa ${i + 2} de conexão...');
         await Future.delayed(const Duration(milliseconds: 800));
       }
@@ -171,6 +183,7 @@ class Gimbal extends ChangeNotifier {
     device = d;
 
     final services = await d.discoverServices();
+    AppLog.add('GIMBAL', 'Serviços: ${services.map((s) => s.uuid.toString()).join(', ')}');
     BluetoothCharacteristic? w, nt;
     for (final s in services) {
       if (!_is(s.uuid, 'ffe0')) continue;
@@ -194,6 +207,8 @@ class Gimbal extends ChangeNotifier {
       }
     }
     _write = w;
+    AppLog.add('GIMBAL', 'Escrita ${w.uuid.toString()} (sem resposta: ${w.properties.writeWithoutResponse}), '
+        'notificação: ${nt?.uuid.toString() ?? 'nenhuma'}, prefixo: $usePrefix');
     _set('Conectado: $n');
 
     await _connSub?.cancel();
@@ -216,6 +231,8 @@ class Gimbal extends ChangeNotifier {
   }
 
   void _onData(List<int> v) {
+    received++;
+    if (received <= 5) AppLog.add('GIMBAL', 'Recebido: ${hex(v)}');
     var d = v;
     if (d.length > 3 && d[0] == 0x02 && d[1] == 0x08) d = d.sublist(3);
     if (d.length >= 10 && d[0] == 0x84 && d[2] == 0x01) {
@@ -266,8 +283,11 @@ class Gimbal extends ChangeNotifier {
         try {
           await w.write(next,
               withoutResponse: w.properties.writeWithoutResponse, timeout: 2);
-        } catch (_) {
+          sent++;
+          if (sent <= 3) AppLog.add('GIMBAL', 'Enviado: ${hex(next)}');
+        } catch (e) {
           // um pacote perdido não importa: o próximo chega em ~60 ms
+          AppLog.throttled('sendErr', const Duration(seconds: 5), 'ERRO', 'Envio ao gimbal: $e');
         }
         next = _pending;
         _pending = null;
