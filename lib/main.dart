@@ -1000,8 +1000,10 @@ class _CameraScreenState extends State<CameraScreen> with WidgetsBindingObserver
                                     ? (gimbal.yaw != null
                                         ? 'Conectado  ${gimbal.yaw!.toStringAsFixed(0)}°'
                                         : 'Conectado')
-                                    : 'Toque p/ conectar',
-                                style: const TextStyle(fontSize: 14, fontWeight: FontWeight.w600),
+                                    : gimbal.status,
+                                style: TextStyle(
+                                    fontSize: gimbal.connected ? 14 : 11, fontWeight: FontWeight.w600),
+                                maxLines: 3,
                                 overflow: TextOverflow.ellipsis,
                               ),
                             ),
