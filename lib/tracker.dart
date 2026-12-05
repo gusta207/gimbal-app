@@ -33,6 +33,10 @@ class _Axis {
   bool moving = false; // histerese: corrigindo ou parado no centro
   double? lastMeas;
   DateTime? lastFrame;
+  // trava de segurança: girando no máximo sem o alvo chegar perto do centro
+  DateTime? satSince;
+  double satErr = 0;
+  DateTime? pauseUntil;
 
   void reset() {
     pv = 0;
@@ -40,6 +44,8 @@ class _Axis {
     moving = false;
     lastMeas = null;
     lastFrame = null;
+    satSince = null;
+    pauseUntil = null;
   }
 }
 
@@ -57,6 +63,9 @@ class Tracker {
   double get gx => _x.g;
   double get gy => _y.g;
   bool get settled => !_x.moving && !_y.moving;
+
+  /// Quantas vezes a trava de segurança parou o gimbal (alvo fora de alcance).
+  int stalls = 0;
 
   bool get hasFace => DateTime.now().difference(_lastFace).inMilliseconds < 700;
 
@@ -129,7 +138,10 @@ class Tracker {
     final k = age < 300 ? 1.0 : (1 - (age - 300) / 400).clamp(0.0, 1.0).toDouble();
     for (final a in [_x, _y]) {
       var target = 0.0;
-      if (has) {
+      final paused = a.pauseUntil != null && now.isBefore(a.pauseUntil!);
+      if (paused) {
+        a.moving = false;
+      } else if (has) {
         final e = a.est;
         final dz = profile.deadZone;
         // histerese: só volta a corrigir quando sai bem do centro
@@ -145,6 +157,24 @@ class Tracker {
         }
       } else {
         a.moving = false;
+      }
+      // girando no máximo há 2,5 s e o alvo não chegou mais perto do centro?
+      // (fim de curso do gimbal ou a IA seguindo algo que se move junto) -> para um pouco
+      if (target.abs() >= profile.vmax * 0.95 && has) {
+        if (a.satSince == null) {
+          a.satSince = now;
+          a.satErr = a.meas.abs();
+        } else if (now.difference(a.satSince!).inMilliseconds > 2500) {
+          if (a.meas.abs() > a.satErr - 0.1) {
+            a.pauseUntil = now.add(const Duration(milliseconds: 2500));
+            a.moving = false;
+            target = 0;
+            stalls++;
+          }
+          a.satSince = null;
+        }
+      } else {
+        a.satSince = null;
       }
       final lim = profile.amax * dt;
       a.v += (target - a.v).clamp(-lim, lim).toDouble();
