@@ -700,6 +700,7 @@ class _CameraScreenState extends State<CameraScreen> with WidgetsBindingObserver
       target = tg;
       fastMove = fast;
       tracker.profile = fast ? esporteProfile : vlogProfile;
+      tracker.yTarget = (tg == TrackTarget.rosto || tg == TrackTarget.grupo) ? -0.2 : 0;
       _clearTrack();
     });
     if (tg == TrackTarget.objeto) _toast('Toque no objeto que você quer seguir');
@@ -712,7 +713,12 @@ class _CameraScreenState extends State<CameraScreen> with WidgetsBindingObserver
       builder: (ctx) => TrackSheet(
         target: target,
         fast: fastMove,
-        onChanged: (tg, fast) => _setTarget(tg, fast),
+        onChanged: (tg, fast) {
+          final changedTarget = tg != target;
+          _setTarget(tg, fast);
+          // escolheu o alvo: fecha a janela para não cobrir a imagem
+          if (changedTarget) Navigator.of(ctx).pop();
+        },
       ),
     );
   }

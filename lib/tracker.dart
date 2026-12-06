@@ -27,7 +27,12 @@ class TrackProfile {
 // Vlog: área central grande e só reage se você sair dela por 0,35 s
 // (olhar para o lado ou mexer a cabeça não move o gimbal)
 const vlogProfile = TrackProfile('Vlog', 0.15, 2.0, 0.3, 0.40, 1.6, startMs: 350, pvStart: 9);
-const esporteProfile = TrackProfile('Esporte', 0.08, 2.6, 0.8, 0.60, 3.0, startMs: 80, pvStart: 0.8);
+// Esporte: no log ainda balançava (±0,6 de um lado ao outro na velocidade máxima)
+const esporteProfile = TrackProfile('Esporte', 0.09, 1.8, 0.5, 0.60, 2.5, startMs: 100, pvStart: 1.0);
+
+/// O gimbal não muda de velocidade na hora: ele mesmo suaviza os comandos.
+/// Esse atraso (~0,22 s) entra na conta de quanto a câmera já girou.
+const _motorLag = 0.22;
 
 /// O eixo vertical (inclinação) tem curso curto: anda mais devagar que o horizontal.
 const _tiltScale = 0.5;
@@ -41,6 +46,7 @@ class _Axis {
   double pv = 0; // velocidade da própria pessoa na imagem (por s)
   double g = 1.0; // quanto a imagem anda por unidade de velocidade por segundo
   double v = 0; // velocidade comandada
+  double vAct = 0; // velocidade que o motor realmente tem (com o atraso dele)
   bool moving = false; // histerese: corrigindo ou parado no centro
   double? lastMeas;
   DateTime? lastFrame;
@@ -53,6 +59,7 @@ class _Axis {
   void reset() {
     pv = 0;
     v = 0;
+    vAct = 0;
     moving = false;
     lastMeas = null;
     lastFrame = null;
@@ -73,7 +80,13 @@ class Tracker {
   /// comandos de 116–121 não moviam nada). Então qualquer movimento pedido
   /// começa já acima desse mínimo.
   static const minOut = 0.16;
-  static double _out(double v) => v.abs() < 0.005 ? 0 : v.sign * (minOut + (1 - minOut) * v.abs());
+  static double _out(double v) {
+    final m = v.abs();
+    if (m < 0.005) return 0;
+    // perto de zero sobe aos poucos até o mínimo (sem tranco perto do centro)
+    if (m < 0.05) return v / 0.05 * (minOut + (1 - minOut) * 0.05);
+    return v.sign * (minOut + (1 - minOut) * m);
+  }
 
   /// Velocidade a enviar ao gimbal (-1..1), já compensando o mínimo do motor.
   double get vx => _out(_x.v);
@@ -86,6 +99,10 @@ class Tracker {
 
   /// Quantas vezes a trava de segurança parou o gimbal (alvo fora de alcance).
   int stalls = 0;
+
+  /// Altura onde o alvo deve ficar (-1 topo, 0 meio). Rosto um pouco acima do meio
+  /// fica mais bonito no vídeo e pede menos inclinação do gimbal.
+  double yTarget = 0;
 
   bool get hasFace => DateTime.now().difference(_lastFace).inMilliseconds < 700;
 
@@ -113,11 +130,16 @@ class Tracker {
     final ft = frameTime ?? now;
     final fresh = now.difference(_lastFace).inMilliseconds < 500;
     _update(_x, 0, nx, ft, now, fresh);
-    _update(_y, 1, ny, ft, now, fresh);
+    _update(_y, 1, ny - yTarget, ft, now, fresh);
     _lastFace = now;
   }
 
   void _update(_Axis a, int axis, double m, DateTime ft, DateTime now, bool fresh) {
+    // passou para o outro lado do centro enquanto corrigia: freia
+    final prev = a.lastMeas;
+    if (fresh && prev != null && a.moving && prev * m < 0 && m.abs() > profile.deadZone * 0.5) {
+      a.v *= 0.4;
+    }
     if (fresh && a.lastMeas != null && a.lastFrame != null) {
       final dt = ft.difference(a.lastFrame!).inMicroseconds / 1e6;
       if (dt > 0.02 && dt < 0.6) {
@@ -156,8 +178,8 @@ class Tracker {
     final now = DateTime.now();
     final age = now.difference(_lastFace).inMilliseconds;
     final has = age < 700;
-    // sem leitura nova há muito tempo: vai parando
-    final k = age < 300 ? 1.0 : (1 - (age - 300) / 400).clamp(0.0, 1.0).toDouble();
+    // perdeu o alvo: para rápido (antes continuava girando ~0,5 s e jogava a câmera longe)
+    final k = age < 200 ? 1.0 : (1 - (age - 200) / 200).clamp(0.0, 1.0).toDouble();
     for (final a in [_x, _y]) {
       final scale = identical(a, _y) ? _tiltScale : 1.0;
       final vmax = profile.vmax * scale;
@@ -215,12 +237,14 @@ class Tracker {
       final lim = profile.amax * dt;
       a.v += (target - a.v).clamp(-lim, lim).toDouble();
       if (a.v.abs() < 0.004) a.v = 0;
+      // o motor chega na velocidade pedida com atraso
+      a.vAct += (a.v - a.vAct) * (dt / _motorLag).clamp(0.0, 1.0);
       // entre uma leitura e outra, a pessoa "anda" na imagem conforme a câmera gira
-      a.est -= a.g * a.v * dt;
+      a.est -= a.g * a.vAct * dt;
       a.est += a.pv * _predict * dt;
       a.est = a.est.clamp(-1.5, 1.5).toDouble();
     }
-    _hist.add((now, _x.v, _y.v));
+    _hist.add((now, _x.vAct, _y.vAct));
     while (_hist.length > 2 && now.difference(_hist.first.$1).inMilliseconds > 1500) {
       _hist.removeAt(0);
     }
