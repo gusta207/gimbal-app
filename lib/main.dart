@@ -631,7 +631,11 @@ class _CameraScreenState extends State<CameraScreen> with WidgetsBindingObserver
       tracker.step(dt);
       px = tracker.vx;
       py = tracker.vy;
-      if (_isFront) px = -px;
+      // câmera da frente olha para o lado oposto: os dois eixos se invertem
+      if (_isFront) {
+        px = -px;
+        py = -py;
+      }
     }
     if (invPan) px = -px;
     if (invTilt) py = -py;
@@ -669,7 +673,9 @@ class _CameraScreenState extends State<CameraScreen> with WidgetsBindingObserver
               'pan $lastPan tilt $lastTilt atraso IA ${_latN == 0 ? '-' : '${_latSum ~/ _latN}ms'} '
               'G ${tracker.gx.toStringAsFixed(2)}/${tracker.gy.toStringAsFixed(2)} '
               '${tracker.settled ? 'centralizado' : 'corrigindo'} travas ${tracker.stalls} '
-              'enviados ${gimbal.sent} recebidos ${gimbal.received}');
+              'enviados ${gimbal.sent} recebidos ${gimbal.received} '
+              'ângulo ${gimbal.pitch?.toStringAsFixed(0) ?? '-'}°/${gimbal.yaw?.toStringAsFixed(0) ?? '-'}° '
+              'câmera ${_isFront ? 'frontal' : 'traseira'}${invPan ? ' invPan' : ''}${invTilt ? ' invTilt' : ''}');
     }
     _secFrames = 0;
     _secHits = 0;

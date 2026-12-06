@@ -167,16 +167,39 @@ class Gimbal extends ChangeNotifier {
     usePrefix = n.isNotEmpty && !n.contains(':') && !n.toUpperCase().contains('M01');
     // mtu: null = não pede pacote maior (alguns gimbais derrubam a conexão)
     Object? last;
-    for (var i = 0; i < 3; i++) {
+    for (var i = 0; i < 2; i++) {
       try {
-        await d.connect(timeout: const Duration(seconds: 12), autoConnect: false, mtu: null);
+        await d.connect(timeout: const Duration(seconds: 10), autoConnect: false, mtu: null);
         last = null;
         break;
       } catch (e) {
         last = e;
         AppLog.add('GIMBAL', 'Falha na conexão ${i + 1}: $e');
         _set('Tentativa ${i + 2} de conexão...');
-        await Future.delayed(const Duration(milliseconds: 800));
+        // limpa a conexão presa do Android antes de tentar de novo (erro 147)
+        try {
+          await d.disconnect();
+        } catch (_) {}
+        await Future.delayed(const Duration(milliseconds: 1200));
+      }
+    }
+    if (last != null) {
+      // último recurso: deixa o próprio Android esperar o gimbal aceitar
+      try {
+        AppLog.add('GIMBAL', 'Tentando conexão automática do Android...');
+        _set('Esperando o gimbal aceitar a conexão...');
+        await d.connect(autoConnect: true, mtu: null);
+        await d.connectionState
+            .where((s) => s == BluetoothConnectionState.connected)
+            .first
+            .timeout(const Duration(seconds: 25));
+        last = null;
+      } catch (e) {
+        last = e;
+        AppLog.add('GIMBAL', 'Conexão automática falhou: $e');
+        try {
+          await d.disconnect();
+        } catch (_) {}
       }
     }
     if (last != null) throw last;
