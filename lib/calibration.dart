@@ -16,6 +16,7 @@ class Calib {
   double lag; // segundos até o motor responder ao comando
   int panDir; // +1: pan > 128 aumenta o ângulo de giro lido do gimbal
   int tiltDir; // +1: tilt > 128 aumenta a inclinação lida do gimbal
+  bool exclusive; // o gimbal só obedece um eixo por vez (giro OU inclinação)
   bool valid;
 
   Calib({
@@ -26,6 +27,7 @@ class Calib {
     this.lag = 0.22,
     this.panDir = 0,
     this.tiltDir = 0,
+    this.exclusive = true,
     this.valid = false,
   });
 
@@ -40,6 +42,7 @@ class Calib {
       lag: p.getDouble('cal_lag') ?? 0.22,
       panDir: p.getInt('cal_panDir') ?? 0,
       tiltDir: p.getInt('cal_tiltDir') ?? 0,
+      exclusive: p.getBool('cal_excl') ?? true,
       valid: true,
     );
   }
@@ -54,6 +57,7 @@ class Calib {
     await p.setDouble('cal_lag', lag);
     await p.setInt('cal_panDir', panDir);
     await p.setInt('cal_tiltDir', tiltDir);
+    await p.setBool('cal_excl', exclusive);
   }
 
   static Future<void> clear() async {
@@ -69,7 +73,7 @@ class Calib {
   @override
   String toString() => 'panMin ${panMin.toStringAsFixed(2)} tiltMin ${tiltMin.toStringAsFixed(2)} '
       'panRate ${panRate.toStringAsFixed(0)}°/s tiltRate ${tiltRate.toStringAsFixed(0)}°/s '
-      'lag ${(lag * 1000).round()}ms panDir $panDir tiltDir $tiltDir';
+      'lag ${(lag * 1000).round()}ms panDir $panDir tiltDir $tiltDir ${exclusive ? 'um-eixo-por-vez' : 'dois-eixos'}';
 }
 
 class CalibCancelled implements Exception {}
@@ -234,6 +238,26 @@ class Calibrator {
       c.tiltDir = tDir >= 0 ? 1 : -1;
       c.tiltMin = _minSpeed(tiltRates);
       c.tiltRate = _slope(tiltRates);
+
+      // ---- os dois eixos ao mesmo tempo: ele obedece os dois? ----
+      onProgress('Testando os dois eixos juntos...', 0.96);
+      {
+        final t0 = _now;
+        await _hold(0.32, 0.30, 0.6);
+        final fy = _fit(t0 + 0.25, _now, true), fp = _fit(t0 + 0.25, _now, false);
+        await _hold(0, 0, 0.25);
+        final t1 = _now;
+        await _hold(-0.32, -0.30, 0.6);
+        final fy2 = _fit(t1 + 0.25, _now, true), fp2 = _fit(t1 + 0.25, _now, false);
+        await _hold(0, 0, 0.3);
+        final yawBoth = (fy.rate.abs() + fy2.rate.abs()) / 2;
+        final pitchBoth = (fp.rate.abs() + fp2.rate.abs()) / 2;
+        final yawAlone = panRates[0.32] ?? 0;
+        // se o giro quase não andou com os dois juntos, ele só faz um eixo por vez
+        c.exclusive = yawAlone > 5 && yawBoth < yawAlone * 0.4;
+        AppLog.add('CALIB', 'Dois eixos juntos: giro ${yawBoth.toStringAsFixed(1)}°/s (sozinho ${yawAlone.toStringAsFixed(1)}), '
+            'inclinação ${pitchBoth.toStringAsFixed(1)}°/s -> ${c.exclusive ? 'UM EIXO POR VEZ' : 'os dois juntos funcionam'}');
+      }
 
       if (lags.isNotEmpty) {
         lags.sort();

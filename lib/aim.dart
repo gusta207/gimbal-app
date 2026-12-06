@@ -27,6 +27,7 @@ class _Ax {
   bool following = false;
   DateTime? outSince;
   double v = 0; // velocidade atual pedida (graus/s)
+  bool active = false; // corrigindo agora (histerese do controle)
 
   void reset() {
     meas = null;
@@ -34,6 +35,7 @@ class _Ax {
     following = false;
     outSince = null;
     v = 0;
+    active = false;
   }
 }
 
@@ -94,14 +96,35 @@ class AimTracker {
   }
 
   /// Comandos para o gimbal agora: (pan, tilt) em -1..1 (128 + x*127).
+  /// Eixo que está com a vez (quando o gimbal só obedece um por vez): 0 giro, 1 inclinação.
+  int _turn = 0;
+
   (double, double) step(double dt) {
     final seen = DateTime.now().difference(_lastSeen).inMilliseconds < 600;
-    final px = _axis(_x, g.yawUnwrapped, dt, seen, profile.moveDeg, calib.panMin, calib.panRate, calib.panDir);
-    final py = _axis(_y, g.pitch, dt, seen, profile.moveDeg * 1.4, calib.tiltMin, calib.tiltRate, calib.tiltDir);
+    var allowX = true, allowY = true;
+    if (calib.exclusive) {
+      // dá a vez para o eixo que está mais longe da mira (o giro tem preferência)
+      final ex = (_x.goal != null && g.yawUnwrapped != null) ? (_x.goal! - g.yawUnwrapped!).abs() : 0.0;
+      final ey = (_y.goal != null && g.pitch != null) ? (_y.goal! - g.pitch!).abs() : 0.0;
+      final xBusy = _x.active || _x.v != 0, yBusy = _y.active || _y.v != 0;
+      if (_turn == 0 && !xBusy && yBusy) _turn = 1;
+      if (_turn == 1 && !yBusy && xBusy) _turn = 0;
+      // troca só quando o eixo da vez terminou (velocidade zero)
+      if (_turn == 0 && _x.v == 0 && !_x.active && ey > 4) _turn = 1;
+      if (_turn == 1 && _y.v == 0 && !_y.active && ex > 3) _turn = 0;
+      allowX = _turn == 0;
+      allowY = _turn == 1;
+    }
+    final px = _axis(_x, g.yawUnwrapped, dt, seen, profile.moveDeg, calib.panMin, calib.panRate, calib.panDir, allowX, 3.0);
+    final py = _axis(_y, g.pitch, dt, seen, profile.moveDeg * 1.4, calib.tiltMin, calib.tiltRate, calib.tiltDir, allowY, 4.0);
     return (px, py);
   }
 
-  double _axis(_Ax ax, double? now, double dt, bool seen, double moveDeg, double minOut, double rate, int dir) {
+  /// Atraso total entre pedir e ver o ângulo mudar (motor + leitura).
+  double get _totalLag => calib.lag + 0.15;
+
+  double _axis(_Ax ax, double? now, double dt, bool seen, double moveDeg, double minOut, double rate, int dir,
+      bool allowed, double startTol) {
     var want = 0.0;
     if (now != null && ax.goal != null && ax.meas != null) {
       if (seen) {
@@ -109,7 +132,7 @@ class AimTracker {
         if (ax.following) {
           // seguindo: a mira acompanha a pessoa; para quando ela sossega e o gimbal chegou
           ax.goal = ax.meas;
-          if ((now - ax.goal!).abs() < 1.5 && ax.v.abs() < 3) {
+          if ((now - ax.goal!).abs() < 3.5 && ax.v == 0 && !ax.active) {
             ax.following = false;
             ax.outSince = null;
           }
@@ -125,12 +148,19 @@ class AimTracker {
       }
       // vai até a mira (mesmo sem ver a pessoa: termina o movimento e para)
       final err = ax.goal! - now;
-      if (err.abs() > 1.2) want = (profile.k * err).clamp(-profile.vmax, profile.vmax).toDouble();
+      // histerese: começa a corrigir com erro > startTol e para ANTES de chegar,
+      // descontando o quanto ainda vai andar por causa do atraso (o motor não
+      // consegue andar devagar: a velocidade mínima dele é ~10–15°/s)
+      final coast = ax.v.abs() * _totalLag;
+      if (!ax.active && err.abs() > startTol && allowed) ax.active = true;
+      if (ax.active && (err.abs() <= coast + 1.0 || err.sign * ax.v < 0 && err.abs() < startTol)) ax.active = false;
+      if (ax.active && allowed) want = (profile.k * err).clamp(-profile.vmax, profile.vmax).toDouble();
     }
     // aceleração limitada = movimento suave
     final lim = profile.amax * dt;
     ax.v += (want - ax.v).clamp(-lim, lim).toDouble();
-    if (want == 0 && ax.v.abs() < 2) ax.v = 0;
+    // parando: abaixo da velocidade mínima do motor não adianta, corta de vez
+    if (want == 0 && ax.v.abs() < 8) ax.v = 0;
     if (ax.v == 0) return 0;
     // graus/s -> comando do motor (medido na calibração). dir: +1 se comando > 128 aumenta o ângulo
     final cmd = (minOut + ax.v.abs() / rate).clamp(0.0, 0.9).toDouble();

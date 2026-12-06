@@ -74,7 +74,7 @@ class _CameraScreenState extends State<CameraScreen> with WidgetsBindingObserver
     options: FaceDetectorOptions(
       performanceMode: FaceDetectorMode.fast,
       enableTracking: true,
-      minFaceSize: 0.04, // acha rosto pequeno (pessoa mais longe)
+      minFaceSize: 0.06, // acha rosto menor (pessoa mais longe) sem deixar a IA lenta
     ),
   );
   final poseDetector = PoseDetector(options: PoseDetectorOptions());

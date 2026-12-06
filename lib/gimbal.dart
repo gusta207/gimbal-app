@@ -29,6 +29,8 @@ class Gimbal extends ChangeNotifier {
   /// Ângulos aproximados enviados pelo gimbal (graus, escala a confirmar).
   double? pitch, roll, yaw;
   int angleCount = 0; // quantas leituras de ângulo chegaram (para a calibração)
+  int angleGlitches = 0; // leituras descartadas por serem impossíveis
+  int _rejectRun = 0;
   double? yawUnwrapped; // giro sem o salto de 180 para -180
   DateTime _angleAt = DateTime.fromMillisecondsSinceEpoch(0);
   final List<(DateTime, double, double)> _angleHist = []; // (hora, giro, inclinação)
@@ -291,9 +293,31 @@ class Gimbal extends ChangeNotifier {
         return x >= 0x8000 ? x - 0x10000 : x;
       }
 
-      pitch = s16(3) / 10;
+      final np = s16(3) / 10;
+      final ny = s16(7) / 10;
+      // leitura impossível ou salto enorme em 0,1 s: pacote de outro tipo, ignora
+      double dYaw(double a, double b) {
+        var d = a - b;
+        while (d > 180) {
+          d -= 360;
+        }
+        while (d < -180) {
+          d += 360;
+        }
+        return d.abs();
+      }
+
+      final bad = np.abs() > 90 || (pitch != null && (np - pitch!).abs() > 30) || (yaw != null && dYaw(ny, yaw!) > 40);
+      // 3 seguidas "estranhas" e plausíveis = o ângulo mudou de verdade (ou a anterior é que era ruim)
+      _rejectRun = bad ? _rejectRun + 1 : 0;
+      if (bad && (np.abs() > 90 || _rejectRun < 3)) {
+        angleGlitches++;
+        if (angleGlitches <= 5) AppLog.add('GIMBAL', 'Ângulo estranho ignorado: ${hex(v)}');
+        return;
+      }
+      pitch = np;
       roll = s16(5) / 10;
-      final newYaw = s16(7) / 10;
+      final newYaw = ny;
       if (yaw != null && yawUnwrapped != null) {
         var d = newYaw - yaw!;
         while (d > 180) {
