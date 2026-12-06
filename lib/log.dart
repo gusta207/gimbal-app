@@ -3,7 +3,7 @@ import 'dart:async';
 import 'package:flutter/foundation.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
-const appVersion = '0.17';
+const appVersion = '0.20';
 
 /// Registro do que o app está fazendo, para achar problemas.
 /// Fica na memória e é salvo a cada poucos segundos (sobrevive se o app fechar sozinho).

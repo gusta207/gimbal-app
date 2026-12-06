@@ -14,6 +14,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 
 import 'gimbal.dart';
 import 'tracker.dart';
+import 'aim.dart';
 import 'calibration.dart';
 import 'dji.dart';
 import 'log.dart';
@@ -67,11 +68,13 @@ class CameraScreen extends StatefulWidget {
 class _CameraScreenState extends State<CameraScreen> with WidgetsBindingObserver {
   final gimbal = Gimbal();
   final tracker = Tracker();
+  late final aim = AimTracker(gimbal); // rastreio por mira (precisa de calibração)
+  bool _aimWarned = false;
   final detector = FaceDetector(
     options: FaceDetectorOptions(
       performanceMode: FaceDetectorMode.fast,
       enableTracking: true,
-      minFaceSize: 0.08,
+      minFaceSize: 0.04, // acha rosto pequeno (pessoa mais longe)
     ),
   );
   final poseDetector = PoseDetector(options: PoseDetectorOptions());
@@ -180,6 +183,7 @@ class _CameraScreenState extends State<CameraScreen> with WidgetsBindingObserver
     fps = prefs.getInt('fps') ?? 30;
     calib = await Calib.load();
     tracker.applyCalib(calib);
+    aim.calib = calib;
     AppLog.add('CALIB', calib.valid ? 'Usando calibração: $calib' : 'Sem calibração (valores padrão)');
 
     // o gimbal e o envio de comandos começam mesmo se a câmera falhar
@@ -558,7 +562,14 @@ class _CameraScreenState extends State<CameraScreen> with WidgetsBindingObserver
     }
     if (main != null) {
       final c = center ?? main.center;
-      tracker.onFace((c.dx / upright.width) * 2 - 1, (c.dy / upright.height) * 2 - 1, frameTime: frameTime);
+      final nx = (c.dx / upright.width) * 2 - 1, ny = (c.dy / upright.height) * 2 - 1;
+      tracker.onFace(nx, ny, frameTime: frameTime);
+      aim
+        ..front = _isFront
+        ..portrait = _deviceDeg() % 180 == 0
+        ..flipX = invPan
+        ..flipY = invTilt
+        ..onDetect(nx, ny, frameTime);
       _latSum += DateTime.now().difference(frameTime).inMilliseconds;
       _latN++;
     }
@@ -634,7 +645,17 @@ class _CameraScreenState extends State<CameraScreen> with WidgetsBindingObserver
     }
 
     var px = 0.0, py = 0.0;
-    if (tracking) {
+    final useAim = tracking && aim.ready;
+    if (useAim) {
+      // mira pela direção na sala: já sai com o sentido certo de cada eixo
+      final (ax, ay) = aim.step(dt);
+      px = ax;
+      py = ay;
+    } else if (tracking) {
+      if (!_aimWarned && !calib.valid) {
+        _aimWarned = true;
+        _toast('Dica: calibre o gimbal (… → Calibrar) para o rastreio ficar suave');
+      }
       tracker.step(dt);
       px = tracker.vx;
       py = tracker.vy;
@@ -646,8 +667,10 @@ class _CameraScreenState extends State<CameraScreen> with WidgetsBindingObserver
         py = -py;
       }
     }
-    if (invPan) px = -px;
-    if (invTilt) py = -py;
+    if (!useAim) {
+      if (invPan) px = -px;
+      if (invTilt) py = -py;
+    }
 
     // limite suave da inclinação: perto do fim de curso não empurra mais
     // (tilt > 128 aumenta o ângulo; limites vistos no log: ~-36° e ~+45°)
@@ -684,6 +707,7 @@ class _CameraScreenState extends State<CameraScreen> with WidgetsBindingObserver
       AppLog.add(
           'RASTREIO',
           '${trackTargetName(target)}/${fastMove ? 'esporte' : 'vlog'} '
+              '${aim.ready ? 'MIRA ${aim.describe()} | ' : 'sem mira (${calib.valid ? 'sem ângulos' : 'sem calibração'}) | '}'
               'quadros ${(_secFrames / s).toStringAsFixed(1)}/s achados ${(_secHits / s).toStringAsFixed(1)}/s '
               'erro x ${tracker.ex.toStringAsFixed(2)} y ${tracker.ey.toStringAsFixed(2)} '
               'vel ${tracker.vx.toStringAsFixed(2)}/${tracker.vy.toStringAsFixed(2)} '
@@ -708,6 +732,10 @@ class _CameraScreenState extends State<CameraScreen> with WidgetsBindingObserver
       fastMove = fast;
       tracker.profile = fast ? esporteProfile : vlogProfile;
       tracker.yTarget = (tg == TrackTarget.rosto || tg == TrackTarget.grupo) ? -0.2 : 0;
+      aim
+        ..profile = fast ? aimEsporte : aimVlog
+        ..yTarget = tracker.yTarget
+        ..reset();
       _clearTrack();
     });
     if (tg == TrackTarget.objeto) _toast('Toque no objeto que você quer seguir');
@@ -1012,6 +1040,7 @@ class _CameraScreenState extends State<CameraScreen> with WidgetsBindingObserver
         calib = c;
         await c.save();
         tracker.applyCalib(c);
+        aim.calib = c;
         msg = 'Calibração concluída!\n${c.describe()}';
       } else {
         msg = 'Não consegui medir o movimento. Veja o log.';

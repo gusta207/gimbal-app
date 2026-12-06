@@ -11,7 +11,7 @@ import 'log.dart';
 class Calib {
   double panMin; // menor velocidade que faz o giro lateral se mexer
   double tiltMin; // idem para a inclinação
-  double panRate; // graus por segundo no comando máximo (giro lateral)
+  double panRate; // rapidez: graus/s a mais para cada 100% de comando acima do mínimo (giro)
   double tiltRate; // idem inclinação
   double lag; // segundos até o motor responder ao comando
   int panDir; // +1: pan > 128 aumenta o ângulo de giro lido do gimbal
@@ -63,7 +63,7 @@ class Calib {
 
   String describe() => valid
       ? 'mínimo giro ${(panMin * 100).round()}% · inclinação ${(tiltMin * 100).round()}%\n'
-          'velocidade máx ${panRate.round()}°/s · ${tiltRate.round()}°/s · resposta ${(lag * 1000).round()} ms'
+          'rapidez giro ${panRate.round()} · inclinação ${tiltRate.round()} · resposta ${(lag * 1000).round()} ms'
       : 'Ainda não calibrado (usando valores padrão)';
 
   @override
@@ -195,7 +195,7 @@ class Calibrator {
       }
       c.panDir = dirVotes >= 0 ? 1 : -1;
       c.panMin = _minSpeed(panRates);
-      c.panRate = _maxRate(panRates);
+      c.panRate = _slope(panRates);
 
       // ---- antes da inclinação: leva o eixo para perto do meio (longe dos limites) ----
       onProgress('Centralizando a inclinação...', 0.6);
@@ -214,7 +214,7 @@ class Calibrator {
       AppLog.add('CALIB', 'Inclinação antes do teste: ${(g.pitch ?? 0).toStringAsFixed(0)}°');
 
       // ---- inclinação (curso curto: toques menores) ----
-      const tiltSpeeds = [0.04, 0.08, 0.12, 0.18, 0.28];
+      const tiltSpeeds = [0.08, 0.14, 0.20, 0.28, 0.38];
       final tiltRates = <double, double>{};
       var tDir = 0;
       for (var i = 0; i < tiltSpeeds.length; i++) {
@@ -233,7 +233,7 @@ class Calibrator {
       }
       c.tiltDir = tDir >= 0 ? 1 : -1;
       c.tiltMin = _minSpeed(tiltRates);
-      c.tiltRate = _maxRate(tiltRates);
+      c.tiltRate = _slope(tiltRates);
 
       if (lags.isNotEmpty) {
         lags.sort();
@@ -270,11 +270,15 @@ class Calibrator {
     return 0.16;
   }
 
-  static double _maxRate(Map<double, double> rates) {
-    if (rates.isEmpty) return 0;
-    final k = rates.keys.reduce(math.max);
-    final r = rates[k] ?? 0;
-    // extrapola do maior teste para o comando máximo (aprox. linear)
-    return k > 0 ? r / k : 0;
+  /// Quantos °/s a mais por unidade de comando, usando os dois testes mais rápidos
+  /// (acima do mínimo o motor responde quase em linha reta).
+  static double _slope(Map<double, double> rates) {
+    final ks = rates.keys.where((k) => (rates[k] ?? 0) > 1.5).toList()..sort();
+    if (ks.length < 2) {
+      if (ks.isEmpty) return 0;
+      return (rates[ks.last] ?? 0) / math.max(ks.last, 0.05);
+    }
+    final k1 = ks[ks.length - 2], k2 = ks.last;
+    return ((rates[k2]! - rates[k1]!) / (k2 - k1)).clamp(5.0, 400.0).toDouble();
   }
 }

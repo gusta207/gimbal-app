@@ -29,6 +29,32 @@ class Gimbal extends ChangeNotifier {
   /// Ângulos aproximados enviados pelo gimbal (graus, escala a confirmar).
   double? pitch, roll, yaw;
   int angleCount = 0; // quantas leituras de ângulo chegaram (para a calibração)
+  double? yawUnwrapped; // giro sem o salto de 180 para -180
+  DateTime _angleAt = DateTime.fromMillisecondsSinceEpoch(0);
+  final List<(DateTime, double, double)> _angleHist = []; // (hora, giro, inclinação)
+
+  /// Os ângulos estão chegando (recebeu algum há menos de 0,5 s)?
+  bool get angleFresh => DateTime.now().difference(_angleAt).inMilliseconds < 500;
+
+  /// Atraso estimado entre o gimbal medir o ângulo e ele chegar no celular.
+  static const _angleDelay = Duration(milliseconds: 80);
+
+  /// Ângulo do gimbal (giro, inclinação) no instante [t], interpolando o histórico.
+  ({double yaw, double pitch})? angleAt(DateTime t) {
+    if (_angleHist.isEmpty) return null;
+    final want = t.add(_angleDelay); // a leitura chega atrasada
+    if (!want.isAfter(_angleHist.first.$1)) return (yaw: _angleHist.first.$2, pitch: _angleHist.first.$3);
+    for (var i = _angleHist.length - 1; i > 0; i--) {
+      final a = _angleHist[i - 1], b = _angleHist[i];
+      if (!want.isBefore(a.$1) && !want.isAfter(b.$1)) {
+        final span = b.$1.difference(a.$1).inMicroseconds;
+        final f = span <= 0 ? 1.0 : want.difference(a.$1).inMicroseconds / span;
+        return (yaw: a.$2 + (b.$2 - a.$2) * f, pitch: a.$3 + (b.$3 - a.$3) * f);
+      }
+    }
+    final l = _angleHist.last;
+    return (yaw: l.$2, pitch: l.$3);
+  }
 
   bool get connected => _write != null;
 
@@ -267,9 +293,27 @@ class Gimbal extends ChangeNotifier {
 
       pitch = s16(3) / 10;
       roll = s16(5) / 10;
-      yaw = s16(7) / 10;
+      final newYaw = s16(7) / 10;
+      if (yaw != null && yawUnwrapped != null) {
+        var d = newYaw - yaw!;
+        while (d > 180) {
+          d -= 360;
+        }
+        while (d < -180) {
+          d += 360;
+        }
+        yawUnwrapped = yawUnwrapped! + d;
+      } else {
+        yawUnwrapped = newYaw;
+      }
+      yaw = newYaw;
       angleCount++;
       final now = DateTime.now();
+      _angleAt = now;
+      _angleHist.add((now, yawUnwrapped!, pitch!));
+      while (_angleHist.length > 40) {
+        _angleHist.removeAt(0);
+      }
       if (now.difference(_lastAngleNotify).inMilliseconds > 200) {
         _lastAngleNotify = now;
         notifyListeners();

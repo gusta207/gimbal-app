@@ -30,7 +30,13 @@ class TrackProfile {
 // (olhar para o lado ou mexer a cabeça não move o gimbal)
 const vlogProfile = TrackProfile('Vlog', 0.15, 2.0, 0.3, 0.40, 1.6, startMs: 350, pvStart: 9);
 // Esporte: no log ainda balançava (±0,6 de um lado ao outro na velocidade máxima)
-const esporteProfile = TrackProfile('Esporte', 0.09, 1.8, 0.5, 0.60, 2.5, startMs: 100, pvStart: 1.0);
+const esporteProfile = TrackProfile('Esporte', 0.09, 1.8, 0.5, 0.60, 1.8, startMs: 100, pvStart: 1.0);
+
+/// Com calibração, 1,0 de velocidade interna vale isso em graus/s (giro e inclinação).
+/// Vlog (máx 0,40) ≈ 24°/s; Esporte (máx 0,60) ≈ 36°/s. A calibração mostrou que
+/// o motor chega a ~50°/s com só 50% de comando: rápido demais para filmar.
+const _refPanDeg = 60.0;
+const _refTiltDeg = 30.0;
 
 /// O gimbal não muda de velocidade na hora: ele mesmo suaviza os comandos.
 /// Esse atraso entra na conta de quanto a câmera já girou (medido na calibração).
@@ -83,28 +89,34 @@ class Tracker {
   /// começa já acima desse mínimo.
   /// (sem calibração usa 16%; com calibração, o valor medido em cada eixo)
   double minOutX = 0.16, minOutY = 0.16;
+  // quanto de comando por unidade de velocidade interna (sem calibração: o resto até 1)
+  double scaleX = 0.84, scaleY = 0.84;
 
-  static double _out(double v, double minOut) {
+  static double _out(double v, double minOut, double scale) {
     final m = v.abs();
     if (m < 0.005) return 0;
     // perto de zero sobe aos poucos até o mínimo (sem tranco perto do centro)
-    if (m < 0.05) return v / 0.05 * (minOut + (1 - minOut) * 0.05);
-    return v.sign * (minOut + (1 - minOut) * m);
+    if (m < 0.05) return v / 0.05 * (minOut + scale * 0.05);
+    return v.sign * (minOut + scale * m).clamp(0.0, 1.0).toDouble();
   }
 
   /// Velocidade a enviar ao gimbal (-1..1), já compensando o mínimo do motor.
-  double get vx => _out(_x.v, minOutX);
-  double get vy => _out(_y.v, minOutY);
+  double get vx => _out(_x.v, minOutX, scaleX);
+  double get vy => _out(_y.v, minOutY, scaleY);
 
   /// Usa os números medidos na calibração.
   void applyCalib(Calib c) {
     if (!c.valid) {
       minOutX = minOutY = 0.16;
+      scaleX = scaleY = 0.84;
       _motorLag = 0.22;
       return;
     }
     minOutX = c.panMin;
     minOutY = c.tiltMin;
+    // converte a velocidade interna em graus/s de verdade usando a rapidez medida
+    if (c.panRate > 5) scaleX = (_refPanDeg / c.panRate).clamp(0.1, 1.0).toDouble();
+    if (c.tiltRate > 5) scaleY = (_refTiltDeg / c.tiltRate).clamp(0.1, 1.0).toDouble();
     _motorLag = c.lag;
   }
   double get ex => _x.meas;
@@ -205,7 +217,8 @@ class Tracker {
         a.moving = false;
       } else if (has) {
         final e = a.est;
-        final dz = profile.deadZone;
+        // na vertical a área central é maior (o eixo tem pouco curso e oscilava)
+        final dz = identical(a, _y) ? profile.deadZone * 1.5 : profile.deadZone;
         // histerese: para ao chegar perto do centro e só volta a corrigir
         // quando a pessoa sai da área central por um tempinho
         if (a.moving) {
