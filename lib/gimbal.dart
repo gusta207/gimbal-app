@@ -55,11 +55,11 @@ class Gimbal extends ChangeNotifier {
     _wantConnected = true;
   }
 
-  /// Sem gimbal: tenta de novo a cada 15 s enquanto o app estiver aberto.
+  /// Sem gimbal: tenta de novo a cada 6 s enquanto o app estiver aberto.
   void _scheduleRetry() {
     _retry?.cancel();
     if (!_wantConnected) return;
-    _retry = Timer(const Duration(seconds: 15), () {
+    _retry = Timer(const Duration(seconds: 6), () {
       if (!connected) autoConnect();
     });
   }

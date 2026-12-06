@@ -631,14 +631,24 @@ class _CameraScreenState extends State<CameraScreen> with WidgetsBindingObserver
       tracker.step(dt);
       px = tracker.vx;
       py = tracker.vy;
-      // câmera da frente olha para o lado oposto: os dois eixos se invertem
+      // medido no log (ângulos do gimbal): na frontal o giro lateral é invertido;
+      // na traseira é a inclinação que inverte
       if (_isFront) {
         px = -px;
+      } else {
         py = -py;
       }
     }
     if (invPan) px = -px;
     if (invTilt) py = -py;
+
+    // limite suave da inclinação: perto do fim de curso não empurra mais
+    // (tilt > 128 aumenta o ângulo; limites vistos no log: ~-36° e ~+45°)
+    final pitch = gimbal.pitch;
+    if (pitch != null && ((pitch >= 38 && py > 0) || (pitch <= -32 && py < 0))) {
+      if (py != 0) AppLog.throttled('tiltLim', const Duration(seconds: 3), 'RASTREIO', 'Inclinação no limite (${pitch.toStringAsFixed(0)}°): parei de empurrar');
+      py = 0;
+    }
 
     final neutral = px.abs() < 0.01 && py.abs() < 0.01;
     if (neutral) {
