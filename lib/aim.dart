@@ -57,18 +57,59 @@ class AimTracker {
   // limites de inclinação (vistos no log: ~-36° e ~+45°)
   static const _pitchMin = -30.0, _pitchMax = 38.0;
 
-  /// Só funciona com calibração e com os ângulos chegando do gimbal.
-  bool get ready =>
-      calib.valid && calib.panRate > 5 && calib.tiltRate > 5 && g.connected && g.angleFresh;
+  /// Só funciona com calibração do giro e com os ângulos chegando do gimbal.
+  bool get ready => calib.valid && calib.panRate > 5 && g.connected && g.angleFresh;
+
+  /// Por que não está pronto (para o log).
+  String get notReadyReason => !calib.valid || calib.panRate <= 5
+      ? 'sem calibração'
+      : !g.connected
+          ? 'gimbal desconectado'
+          : 'sem ângulos';
+
+  // inclinação: se a calibração não mediu, usa valores típicos deste gimbal
+  double get _tiltMin => calib.tiltRate > 5 ? calib.tiltMin : 0.22;
+  double get _tiltRate => calib.tiltRate > 5 ? calib.tiltRate : 80;
+  int get _tiltDir => calib.tiltDir != 0 ? calib.tiltDir : 1;
 
   // Metade do campo de visão (graus). Valores de propósito um pouco menores que o
   // real: assim ele nunca passa do ponto; no máximo chega em 2 passos.
   double get _halfX => front ? (portrait ? 22.0 : 32.0) : (portrait ? 24.0 : 34.0);
   double get _halfY => front ? (portrait ? 32.0 : 22.0) : (portrait ? 34.0 : 24.0);
-  // direção: na frontal, pessoa à direita = aumentar o giro; na traseira, o contrário
-  // (frontal confirmado nos testes; traseira deduzida)
-  double get _sx => (front ? 1.0 : -1.0) * (flipX ? -1 : 1);
-  double get _sy => (front ? 1.0 : -1.0) * (flipY ? -1 : 1);
+  // Direção de cada eixo (pessoa à direita = aumentar ou diminuir o giro?).
+  // Começa com o que foi visto na frontal e é DESCOBERTA SOZINHA enquanto o gimbal
+  // se mexe: com a direção certa, a posição da pessoa na sala fica estável; com a
+  // errada, ela "anda" junto com a câmera.
+  double _signX = 1, _signY = 1;
+  bool _signXSure = false, _signYSure = false;
+  bool? _lastFront;
+  final List<(double, double, double)> _bufX = []; // (ângulo, w+, w-)
+  final List<(double, double, double)> _bufY = [];
+  String? signLog; // mensagem para o log quando descobre uma direção
+
+  double get _sx => _signX * (flipX ? -1 : 1);
+  double get _sy => _signY * (flipY ? -1 : 1);
+
+  /// Escolhe a direção cuja posição na sala variou menos enquanto o gimbal girou.
+  /// Devolve +1/-1 quando tiver certeza, ou null.
+  static double? _decide(List<(double, double, double)> b) {
+    if (b.length < 12) return null;
+    var amin = b.first.$1, amax = b.first.$1;
+    for (final s in b) {
+      if (s.$1 < amin) amin = s.$1;
+      if (s.$1 > amax) amax = s.$1;
+    }
+    if (amax - amin < 10) return null; // precisa ter girado pelo menos 10°
+    double variance(double Function((double, double, double)) f) {
+      final m = b.map(f).reduce((a, c) => a + c) / b.length;
+      return b.map((s) => (f(s) - m) * (f(s) - m)).reduce((a, c) => a + c) / b.length;
+    }
+
+    final vp = variance((s) => s.$2), vm = variance((s) => s.$3);
+    if (vp < vm * 0.5) return 1;
+    if (vm < vp * 0.5) return -1;
+    return null;
+  }
 
   double? get goalYaw => _x.goal;
   double? get goalPitch => _y.goal;
@@ -77,6 +118,8 @@ class AimTracker {
   void reset() {
     _x.reset();
     _y.reset();
+    _bufX.clear();
+    _bufY.clear();
   }
 
   /// Nova detecção. nx, ny de -1 a 1 (posição na imagem em pé, sem espelho).
@@ -84,6 +127,41 @@ class AimTracker {
     final a = g.angleAt(frameTime);
     if (a == null) return;
     _lastSeen = DateTime.now();
+    // trocou de câmera: descobre a direção de novo
+    if (_lastFront != front) {
+      _lastFront = front;
+      _signX = 1;
+      _signY = 1;
+      _signXSure = _signYSure = false;
+      reset();
+    }
+    final py = ny - yTarget;
+    if (!_signXSure) {
+      _bufX.add((a.yaw, a.yaw + nx * _halfX, a.yaw - nx * _halfX));
+      if (_bufX.length > 30) _bufX.removeAt(0);
+      final d = _decide(_bufX);
+      if (d != null) {
+        _signXSure = true;
+        if (d != _signX) {
+          _signX = d;
+          _x.reset();
+        }
+        signLog = 'Direção do giro descoberta: ${d > 0 ? '+' : '-'} (câmera ${front ? 'frontal' : 'traseira'})';
+      }
+    }
+    if (!_signYSure) {
+      _bufY.add((a.pitch, a.pitch + py * _halfY, a.pitch - py * _halfY));
+      if (_bufY.length > 30) _bufY.removeAt(0);
+      final d = _decide(_bufY);
+      if (d != null) {
+        _signYSure = true;
+        if (d != _signY) {
+          _signY = d;
+          _y.reset();
+        }
+        signLog = 'Direção da inclinação descoberta: ${d > 0 ? '+' : '-'} (câmera ${front ? 'frontal' : 'traseira'})';
+      }
+    }
     final wx = a.yaw + _sx * nx * _halfX;
     final wy = a.pitch + _sy * (ny - yTarget) * _halfY;
     _feed(_x, wx);
@@ -116,7 +194,7 @@ class AimTracker {
       allowY = _turn == 1;
     }
     final px = _axis(_x, g.yawUnwrapped, dt, seen, profile.moveDeg, calib.panMin, calib.panRate, calib.panDir, allowX, 3.0);
-    final py = _axis(_y, g.pitch, dt, seen, profile.moveDeg * 1.4, calib.tiltMin, calib.tiltRate, calib.tiltDir, allowY, 4.0);
+    final py = _axis(_y, g.pitch, dt, seen, profile.moveDeg * 1.4, _tiltMin, _tiltRate, _tiltDir, allowY, 4.0);
     return (px, py);
   }
 
@@ -171,5 +249,6 @@ class AimTracker {
       'mira ${_x.goal?.toStringAsFixed(0) ?? '-'}°/${_y.goal?.toStringAsFixed(0) ?? '-'}° '
       'agora ${g.yawUnwrapped?.toStringAsFixed(0) ?? '-'}°/${g.pitch?.toStringAsFixed(0) ?? '-'}° '
       'pessoa ${_x.meas?.toStringAsFixed(0) ?? '-'}°/${_y.meas?.toStringAsFixed(0) ?? '-'}° '
-      '${following ? 'seguindo' : 'parado'} vel ${_x.v.toStringAsFixed(0)}/${_y.v.toStringAsFixed(0)}°/s';
+      '${following ? 'seguindo' : 'parado'} vel ${_x.v.toStringAsFixed(0)}/${_y.v.toStringAsFixed(0)}°/s '
+      'dir ${_signX > 0 ? '+' : '-'}${_signXSure ? '' : '?'}/${_signY > 0 ? '+' : '-'}${_signYSure ? '' : '?'}';
 }

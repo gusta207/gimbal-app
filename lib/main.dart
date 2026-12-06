@@ -141,6 +141,7 @@ class _CameraScreenState extends State<CameraScreen> with WidgetsBindingObserver
   Timer? tick;
   bool _starting = false; // câmera sendo aberta
   bool calibrating = false;
+  double? _roll0; // rolagem no começo do rastreio (para a trava de segurança)
   Calib calib = Calib();
   bool _loggedFormat = false;
   int _lastDeviceDeg = -1;
@@ -638,6 +639,21 @@ class _CameraScreenState extends State<CameraScreen> with WidgetsBindingObserver
     final dt = now.difference(lastTick).inMicroseconds / 1e6;
     lastTick = now;
     if (calibrating) return; // a calibração controla o gimbal sozinha
+
+    // segurança: se o celular inclinar demais ou tombar de lado, desliga o rastreio
+    final sp = gimbal.pitch, sr = gimbal.roll;
+    if (!tracking) {
+      _roll0 = sr;
+    } else if (sp != null && sr != null) {
+      _roll0 ??= sr;
+      if (sp.abs() > 55 || (sr - _roll0!).abs() > 30) {
+        AppLog.add('SEGURANCA', 'Gimbal fora do equilíbrio: inclinação ${sp.toStringAsFixed(0)}°, '
+            'rolagem ${sr.toStringAsFixed(0)}° (início ${_roll0!.toStringAsFixed(0)}°). Rastreio desligado.');
+        _setTarget(TrackTarget.off, fastMove);
+        _toast('O gimbal saiu do equilíbrio: desliguei o rastreio por segurança');
+        idleSends = 0;
+      }
+    }
     if (!gimbal.connected) {
       tracker.reset();
       idleSends = 0;
@@ -659,13 +675,9 @@ class _CameraScreenState extends State<CameraScreen> with WidgetsBindingObserver
       tracker.step(dt);
       px = tracker.vx;
       py = tracker.vy;
-      // medido no log (ângulos do gimbal): na frontal o giro lateral é invertido;
-      // na traseira é a inclinação que inverte
-      if (_isFront) {
-        px = -px;
-      } else {
-        py = -py;
-      }
+      // modo antigo (sem mira). No log da traseira, inverter a inclinação fez o
+      // gimbal fugir (girou 140° e apontou para o teto): usa o mesmo da frontal.
+      px = -px;
     }
     if (!useAim) {
       if (invPan) px = -px;
@@ -703,11 +715,16 @@ class _CameraScreenState extends State<CameraScreen> with WidgetsBindingObserver
       _lastStalls = tracker.stalls;
       _toast('O alvo não chega ao centro: pausei o gimbal (fim de curso ou alvo errado)');
     }
+    final sl = aim.signLog;
+    if (sl != null) {
+      aim.signLog = null;
+      AppLog.add('MIRA', sl);
+    }
     if (tracking) {
       AppLog.add(
           'RASTREIO',
           '${trackTargetName(target)}/${fastMove ? 'esporte' : 'vlog'} '
-              '${aim.ready ? 'MIRA ${aim.describe()} | ' : 'sem mira (${calib.valid ? 'sem ângulos' : 'sem calibração'}) | '}'
+              '${aim.ready ? 'MIRA ${aim.describe()} | ' : 'sem mira (${aim.notReadyReason}) | '}'
               'quadros ${(_secFrames / s).toStringAsFixed(1)}/s achados ${(_secHits / s).toStringAsFixed(1)}/s '
               'erro x ${tracker.ex.toStringAsFixed(2)} y ${tracker.ey.toStringAsFixed(2)} '
               'vel ${tracker.vx.toStringAsFixed(2)}/${tracker.vy.toStringAsFixed(2)} '

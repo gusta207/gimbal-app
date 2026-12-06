@@ -100,6 +100,7 @@ class Calibrator {
   int _lastCount = -1;
   double _yawUnwrapped = 0;
   double? _lastYawRaw;
+  double? _roll0;
 
   double get _now => _sw.elapsedMicroseconds / 1e6;
 
@@ -134,6 +135,13 @@ class Calibrator {
     while (_now < end) {
       if (cancelled) throw CalibCancelled();
       if (!g.connected) throw Exception('gimbal desconectou');
+      // segurança: inclinou demais ou o celular girou de lado -> para tudo
+      final p = g.pitch, r = g.roll;
+      _roll0 ??= r;
+      if ((p != null && p.abs() > 55) || (r != null && _roll0 != null && (r - _roll0!).abs() > 30)) {
+        throw Exception('o gimbal saiu do equilíbrio (inclinação ${p?.toStringAsFixed(0)}°, '
+            'rolagem ${r?.toStringAsFixed(0)}°) — parei por segurança');
+      }
       g.sendSpeed(pv, tv);
       await Future.delayed(const Duration(milliseconds: 60));
     }
@@ -218,7 +226,7 @@ class Calibrator {
       AppLog.add('CALIB', 'Inclinação antes do teste: ${(g.pitch ?? 0).toStringAsFixed(0)}°');
 
       // ---- inclinação (curso curto: toques menores) ----
-      const tiltSpeeds = [0.08, 0.14, 0.20, 0.28, 0.38];
+      const tiltSpeeds = [0.12, 0.18, 0.24, 0.32, 0.42];
       final tiltRates = <double, double>{};
       var tDir = 0;
       for (var i = 0; i < tiltSpeeds.length; i++) {
@@ -226,7 +234,7 @@ class Calibrator {
         onProgress('Inclinação: velocidade ${(s * 100).round()}%', 0.62 + 0.33 * i / tiltSpeeds.length);
         for (final sign in [1.0, -1.0]) {
           final t0 = _now;
-          await _hold(0, s * sign, 0.5);
+          await _hold(0, s * sign, 0.75);
           final f = _fit(t0 + 0.25, _now, false);
           await _hold(0, 0, 0.25);
           if (f.n >= 3) {
