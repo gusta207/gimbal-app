@@ -28,6 +28,7 @@ class Gimbal extends ChangeNotifier {
 
   /// Ângulos aproximados enviados pelo gimbal (graus, escala a confirmar).
   double? pitch, roll, yaw;
+  int angleCount = 0; // quantas leituras de ângulo chegaram (para a calibração)
 
   bool get connected => _write != null;
 
@@ -267,6 +268,7 @@ class Gimbal extends ChangeNotifier {
       pitch = s16(3) / 10;
       roll = s16(5) / 10;
       yaw = s16(7) / 10;
+      angleCount++;
       final now = DateTime.now();
       if (now.difference(_lastAngleNotify).inMilliseconds > 200) {
         _lastAngleNotify = now;

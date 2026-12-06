@@ -1,3 +1,5 @@
+import 'calibration.dart';
+
 /// Controle de movimento do rastreio.
 ///
 /// O problema de seguir alguém com a câmera: a IA demora para responder, e
@@ -31,8 +33,8 @@ const vlogProfile = TrackProfile('Vlog', 0.15, 2.0, 0.3, 0.40, 1.6, startMs: 350
 const esporteProfile = TrackProfile('Esporte', 0.09, 1.8, 0.5, 0.60, 2.5, startMs: 100, pvStart: 1.0);
 
 /// O gimbal não muda de velocidade na hora: ele mesmo suaviza os comandos.
-/// Esse atraso (~0,22 s) entra na conta de quanto a câmera já girou.
-const _motorLag = 0.22;
+/// Esse atraso entra na conta de quanto a câmera já girou (medido na calibração).
+double _motorLag = 0.22;
 
 /// O eixo vertical (inclinação) tem curso curto: anda mais devagar que o horizontal.
 const _tiltScale = 0.5;
@@ -79,8 +81,10 @@ class Tracker {
   /// Abaixo de ~16% da velocidade o motor do gimbal nem se mexe (visto no log:
   /// comandos de 116–121 não moviam nada). Então qualquer movimento pedido
   /// começa já acima desse mínimo.
-  static const minOut = 0.16;
-  static double _out(double v) {
+  /// (sem calibração usa 16%; com calibração, o valor medido em cada eixo)
+  double minOutX = 0.16, minOutY = 0.16;
+
+  static double _out(double v, double minOut) {
     final m = v.abs();
     if (m < 0.005) return 0;
     // perto de zero sobe aos poucos até o mínimo (sem tranco perto do centro)
@@ -89,8 +93,20 @@ class Tracker {
   }
 
   /// Velocidade a enviar ao gimbal (-1..1), já compensando o mínimo do motor.
-  double get vx => _out(_x.v);
-  double get vy => _out(_y.v);
+  double get vx => _out(_x.v, minOutX);
+  double get vy => _out(_y.v, minOutY);
+
+  /// Usa os números medidos na calibração.
+  void applyCalib(Calib c) {
+    if (!c.valid) {
+      minOutX = minOutY = 0.16;
+      _motorLag = 0.22;
+      return;
+    }
+    minOutX = c.panMin;
+    minOutY = c.tiltMin;
+    _motorLag = c.lag;
+  }
   double get ex => _x.meas;
   double get ey => _y.meas;
   double get gx => _x.g;

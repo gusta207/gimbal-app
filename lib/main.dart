@@ -14,6 +14,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 
 import 'gimbal.dart';
 import 'tracker.dart';
+import 'calibration.dart';
 import 'dji.dart';
 import 'log.dart';
 import 'widgets.dart';
@@ -136,6 +137,8 @@ class _CameraScreenState extends State<CameraScreen> with WidgetsBindingObserver
 
   Timer? tick;
   bool _starting = false; // câmera sendo aberta
+  bool calibrating = false;
+  Calib calib = Calib();
   bool _loggedFormat = false;
   int _lastDeviceDeg = -1;
   int _lastStalls = 0;
@@ -175,6 +178,9 @@ class _CameraScreenState extends State<CameraScreen> with WidgetsBindingObserver
     showGrid = prefs.getBool('grid') ?? true;
     resIdx = prefs.getInt('res') ?? 1;
     fps = prefs.getInt('fps') ?? 30;
+    calib = await Calib.load();
+    tracker.applyCalib(calib);
+    AppLog.add('CALIB', calib.valid ? 'Usando calibração: $calib' : 'Sem calibração (valores padrão)');
 
     // o gimbal e o envio de comandos começam mesmo se a câmera falhar
     tick = Timer.periodic(const Duration(milliseconds: 60), (_) => _onTick());
@@ -620,6 +626,7 @@ class _CameraScreenState extends State<CameraScreen> with WidgetsBindingObserver
     final now = DateTime.now();
     final dt = now.difference(lastTick).inMicroseconds / 1e6;
     lastTick = now;
+    if (calibrating) return; // a calibração controla o gimbal sozinha
     if (!gimbal.connected) {
       tracker.reset();
       idleSends = 0;
@@ -913,6 +920,15 @@ class _CameraScreenState extends State<CameraScreen> with WidgetsBindingObserver
                   },
                 ),
                 ListTile(
+                  leading: const Icon(Icons.tune),
+                  title: const Text('Calibrar movimento do gimbal'),
+                  subtitle: Text(calib.describe()),
+                  onTap: () {
+                    Navigator.pop(ctx);
+                    _calibrate();
+                  },
+                ),
+                ListTile(
                   leading: const Icon(Icons.receipt_long),
                   title: const Text('Registro (log) do app'),
                   subtitle: const Text('Para copiar e mandar no chat quando algo der errado'),
@@ -941,6 +957,83 @@ class _CameraScreenState extends State<CameraScreen> with WidgetsBindingObserver
             ),
           ),
         ),
+      ),
+    );
+  }
+
+  /// Calibração: mede o motor de verdade (velocidade mínima, rapidez e atraso).
+  Future<void> _calibrate() async {
+    if (!gimbal.connected) {
+      _toast('Conecte o gimbal antes de calibrar');
+      return;
+    }
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Calibrar movimento'),
+        content: const Text('O gimbal vai dar pequenos giros para os lados e para cima/baixo '
+            'por cerca de 20 segundos.\n\nDeixe o gimbal parado em uma mesa, com o celular '
+            'preso e nada encostando nele.'),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('Cancelar')),
+          FilledButton(onPressed: () => Navigator.pop(ctx, true), child: const Text('Começar')),
+        ],
+      ),
+    );
+    if (ok != true || !mounted) return;
+    _setTarget(TrackTarget.off, fastMove);
+    final progress = ValueNotifier<(String, double)>(('Preparando...', 0));
+    final cal = Calibrator(gimbal, (s, p) => progress.value = (s, p));
+    setState(() => calibrating = true);
+    AppLog.add('CALIB', 'Calibração iniciada');
+    showDialog(
+      context: context,
+      barrierDismissible: false,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Calibrando...'),
+        content: ValueListenableBuilder<(String, double)>(
+          valueListenable: progress,
+          builder: (_, v, __) => Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              LinearProgressIndicator(value: v.$2),
+              const SizedBox(height: 12),
+              Text(v.$1),
+            ],
+          ),
+        ),
+        actions: [TextButton(onPressed: () => cal.cancelled = true, child: const Text('Parar'))],
+      ),
+    );
+    String msg;
+    try {
+      final c = await cal.run();
+      if (c.valid) {
+        calib = c;
+        await c.save();
+        tracker.applyCalib(c);
+        msg = 'Calibração concluída!\n${c.describe()}';
+      } else {
+        msg = 'Não consegui medir o movimento. Veja o log.';
+      }
+    } on CalibCancelled {
+      msg = 'Calibração cancelada';
+      AppLog.add('CALIB', msg);
+    } catch (e) {
+      msg = 'Erro na calibração: $e';
+      AppLog.add('ERRO', msg);
+    } finally {
+      calibrating = false;
+    }
+    if (!mounted) return;
+    Navigator.of(context, rootNavigator: true).pop(); // fecha o "Calibrando..."
+    setState(() {});
+    showDialog(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Calibração'),
+        content: Text(msg),
+        actions: [TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('OK'))],
       ),
     );
   }
