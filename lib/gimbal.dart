@@ -164,7 +164,7 @@ class Gimbal extends ChangeNotifier {
     btns.forEach((k, v) {
       final before = _prevBtn[k] ?? 0;
       _prevBtn[k] = v;
-      if (v != 0 && before == 0 && stateCount > 1) onButton?.call(k, v);
+      if (v != 0 && v != before && stateCount > 1) onButton?.call(k, v);
     });
     if (raw != _lastStateRaw) {
       _lastStateRaw = raw;
