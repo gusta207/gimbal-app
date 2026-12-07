@@ -1,3 +1,4 @@
+import 'dart:math' as math;
 import 'calibration.dart';
 import 'gimbal.dart';
 
@@ -28,8 +29,20 @@ class _Ax {
   DateTime? outSince;
   double v = 0; // velocidade atual pedida (graus/s)
   bool active = false; // corrigindo agora (histerese do controle)
+  final hist = <(DateTime, double)>[]; // ângulos recentes do eixo (velocidade real)
+
+  /// Velocidade REAL do eixo (graus/s), medida pelos ângulos dos últimos ~250 ms.
+  double measuredSpeed(double now) {
+    final t = DateTime.now();
+    hist.add((t, now));
+    hist.removeWhere((e) => t.difference(e.$1).inMilliseconds > 400);
+    final old = hist.firstWhere((e) => t.difference(e.$1).inMilliseconds <= 400, orElse: () => hist.first);
+    final dtv = t.difference(old.$1).inMilliseconds / 1000;
+    return dtv < 0.15 ? 0 : (now - old.$2) / dtv;
+  }
 
   void reset() {
+    hist.clear();
     meas = null;
     goal = null;
     following = false;
@@ -226,6 +239,8 @@ class AimTracker {
     return (px, py);
   }
 
+  static const _vmin = 10.0;
+
   /// Atraso total entre pedir e ver o ângulo mudar (motor + leitura).
   double get _totalLag => calib.lag + 0.15;
 
@@ -257,10 +272,17 @@ class AimTracker {
       // histerese: começa a corrigir com erro > startTol e para ANTES de chegar,
       // descontando o quanto ainda vai andar por causa do atraso (o motor não
       // consegue andar devagar: a velocidade mínima dele é ~10–15°/s)
-      final coast = ax.v.abs() * _totalLag;
+      // freia pela velocidade REAL (perto do mínimo o motor anda bem mais rápido
+      // que o pedido: no teste ao vivo da v0.33 a mira era -6° e ele foi a -17°)
+      final vm = ax.measuredSpeed(now);
+      final coast = math.max(ax.v.abs(), vm.abs()) * _totalLag;
       if (!ax.active && err.abs() > startTol && allowed) ax.active = true;
       if (ax.active && (err.abs() <= coast + 1.0 || err.sign * ax.v < 0 && err.abs() < startTol)) ax.active = false;
-      if (ax.active && allowed) want = (profile.k * err).clamp(-profile.vmax, profile.vmax).toDouble();
+      if (ax.active && allowed) {
+        want = (profile.k * err).clamp(-profile.vmax, profile.vmax).toDouble();
+        // abaixo de ~10°/s o motor é imprevisível: ou pede pelo menos isso, ou nada
+        if (want != 0 && want.abs() < _vmin) want = want.sign * _vmin;
+      }
     }
     // aceleração limitada = movimento suave
     final lim = profile.amax * dt;
