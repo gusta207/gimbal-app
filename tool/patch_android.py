@@ -109,14 +109,37 @@ for act in (android / "app" / "src" / "main").rglob("MainActivity.*"):
         act.write_text(f"""package {pkg}
 
 import android.os.Bundle
+import android.view.KeyEvent
 import android.view.WindowManager
 import io.flutter.embedding.android.FlutterActivity
+import io.flutter.embedding.engine.FlutterEngine
+import io.flutter.plugin.common.MethodChannel
 
 class MainActivity : FlutterActivity() {{
+    private var keys: MethodChannel? = null
+
     override fun onCreate(savedInstanceState: Bundle?) {{
         super.onCreate(savedInstanceState)
         // não deixa a tela apagar enquanto o app está aberto
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+    }}
+
+    override fun configureFlutterEngine(flutterEngine: FlutterEngine) {{
+        super.configureFlutterEngine(flutterEngine)
+        keys = MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "gimbal/keys")
+    }}
+
+    // Volume/câmera (do celular ou do botão do gimbal) viram disparador e não mexem no volume.
+    // O Flutter não recebe essas teclas sozinho (teste ao vivo v0.38).
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean {{
+        val c = event.keyCode
+        if (c == KeyEvent.KEYCODE_VOLUME_UP || c == KeyEvent.KEYCODE_VOLUME_DOWN || c == KeyEvent.KEYCODE_CAMERA) {{
+            if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0) {{
+                keys?.invokeMethod("key", mapOf("code" to c, "device" to (event.device?.name ?: "")))
+            }}
+            return true
+        }}
+        return super.dispatchKeyEvent(event)
     }}
 }}
 """, encoding="utf-8")
