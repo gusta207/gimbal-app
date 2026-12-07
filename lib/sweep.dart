@@ -88,6 +88,8 @@ class SweepRun {
     _sentAt = DateTime.now();
     // o gimbal entende o giro entre -180° e 180°
     final raw = ((t + 180) % 360) - 180;
-    g.sendAngle(yaw: raw.round(), pitch: _pitch, speed: speed);
+    // modo 0: respeita a velocidade (o modo 15 ignora e vai rápido — teste ao vivo v0.29).
+    // No fim, _endSweep -> resumeSpeed destrava com uma posição no modo 15.
+    g.sendAngle(yaw: raw.round(), pitch: _pitch, speed: speed, mode: 0);
   }
 }
