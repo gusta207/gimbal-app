@@ -148,6 +148,9 @@ class _CameraScreenState extends State<CameraScreen> with WidgetsBindingObserver
   int? rotOffset; // correção de rotação que funcionou (graus)
   int rotTry = 0; // índice da rotação em teste
   int emptyFrames = 0;
+  // Rosto perdido (de lado, de costas, longe): segue a cabeça pelo corpo até achar de novo
+  DateTime? _faceMissSince;
+  bool _bodyFallback = false;
   int framesIn = 0, detections = 0;
   String camInfo = '';
   int lastPan = 128, lastTilt = 128;
@@ -608,6 +611,27 @@ class _CameraScreenState extends State<CameraScreen> with WidgetsBindingObserver
           main = pick.$1;
           trackId = pick.$2;
           others = [for (final c in cands) if (c.$1 != main) c.$1];
+          _faceMissSince = null;
+          if (_bodyFallback) {
+            _bodyFallback = false;
+            AppLog.add('RASTREIO', 'Rosto achado de novo');
+          }
+        } else {
+          final now = DateTime.now();
+          _faceMissSince ??= now;
+          // sem rosto há 0,3 s: procura a pessoa pelo corpo e mira na cabeça
+          if (now.difference(_faceMissSince!).inMilliseconds > 300) {
+            final poses = await poseDetector.processImage(input);
+            final head = poses.isEmpty ? null : _headFromPose(poses.first);
+            if (head != null) {
+              main = head.$1;
+              center = head.$2;
+              if (!_bodyFallback) {
+                _bodyFallback = true;
+                AppLog.add('RASTREIO', 'Rosto perdido: seguindo pelo corpo');
+              }
+            }
+          }
         }
       case TrackTarget.grupo:
         final faces = await detector.processImage(input);
@@ -746,6 +770,40 @@ class _CameraScreenState extends State<CameraScreen> with WidgetsBindingObserver
     });
   }
 
+  /// Cabeça a partir da pose (para quando o rosto não aparece): caixa e ponto de mira.
+  (Rect, Offset)? _headFromPose(Pose p) {
+    final lm = p.landmarks;
+    PoseLandmark? ok(PoseLandmarkType t) {
+      final l = lm[t];
+      return (l != null && l.likelihood > 0.5) ? l : null;
+    }
+
+    final headPts = [
+      PoseLandmarkType.nose,
+      PoseLandmarkType.leftEye,
+      PoseLandmarkType.rightEye,
+      PoseLandmarkType.leftEar,
+      PoseLandmarkType.rightEar,
+    ].map(ok).whereType<PoseLandmark>().toList();
+    final sh = [PoseLandmarkType.leftShoulder, PoseLandmarkType.rightShoulder].map(ok).whereType<PoseLandmark>().toList();
+    Offset c;
+    double size;
+    if (headPts.isNotEmpty) {
+      c = Offset(headPts.map((l) => l.x).reduce((a, b) => a + b) / headPts.length,
+          headPts.map((l) => l.y).reduce((a, b) => a + b) / headPts.length);
+      size = sh.length == 2 ? (sh[0].x - sh[1].x).abs() * 0.7 : 80;
+    } else if (sh.length == 2) {
+      // de costas: a cabeça fica acima do meio dos ombros
+      final w = (sh[0].x - sh[1].x).abs();
+      c = Offset((sh[0].x + sh[1].x) / 2, (sh[0].y + sh[1].y) / 2 - w * 0.6);
+      size = w * 0.7;
+    } else {
+      return null;
+    }
+    size = size.clamp(40.0, 600.0).toDouble();
+    return (Rect.fromCenter(center: c, width: size, height: size), c);
+  }
+
   /// Mantém o alvo escolhido; se ele sumir, pega o maior.
   (Rect, int?)? _pick(List<(Rect, int?)> list) {
     if (list.isEmpty) return null;
@@ -768,6 +826,8 @@ class _CameraScreenState extends State<CameraScreen> with WidgetsBindingObserver
     candidates = [];
     tracker.reset();
     idleSends = 0;
+    _faceMissSince = null;
+    _bodyFallback = false;
   }
 
   /// Toque na tela: com o seguir ligado escolhe o rosto; senão, foca e mede a luz ali.
