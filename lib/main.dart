@@ -181,7 +181,20 @@ class _CameraScreenState extends State<CameraScreen> with WidgetsBindingObserver
     _init();
   }
 
+  int? _lastDir;
+
   void _refresh() {
+    // o gimbal gira o celular (botão M 2x ou "Girar celular"): a tela acompanha,
+    // mesmo com a rotação automática do Android desligada
+    final d = gimbal.direction;
+    if (d != null && d != _lastDir) {
+      final first = _lastDir == null;
+      _lastDir = d;
+      if (!first) AppLog.add('GIMBAL', 'Celular ${d == 0 ? 'na horizontal' : 'na vertical'}');
+      SystemChrome.setPreferredOrientations(d == 0
+          ? [DeviceOrientation.landscapeLeft, DeviceOrientation.landscapeRight]
+          : [DeviceOrientation.portraitUp]);
+    }
     if (mounted) setState(() {});
   }
 
@@ -533,7 +546,19 @@ class _CameraScreenState extends State<CameraScreen> with WidgetsBindingObserver
               PoseLandmarkType.leftHip,
               PoseLandmarkType.rightHip,
             ].map((k) => lm[k]).where((l) => l != null && l.likelihood > 0.5).toList();
-            if (torso.length >= 2) {
+            final sh = [PoseLandmarkType.leftShoulder, PoseLandmarkType.rightShoulder]
+                .map((k) => lm[k])
+                .where((l) => l != null && l.likelihood > 0.5)
+                .toList();
+            final nose = lm[PoseLandmarkType.nose];
+            if (sh.isNotEmpty) {
+              // mira entre o rosto e os ombros: enquadra a pessoa sem cortar a cabeça
+              final sx = sh.map((l) => l!.x).reduce((a, b) => a + b) / sh.length;
+              final sy = sh.map((l) => l!.y).reduce((a, b) => a + b) / sh.length;
+              center = (nose != null && nose.likelihood > 0.5)
+                  ? Offset((sx + nose.x) / 2, (sy + nose.y) / 2)
+                  : Offset(sx, sy);
+            } else if (torso.length >= 2) {
               final cx = torso.map((l) => l!.x).reduce((a, b) => a + b) / torso.length;
               final cy = torso.map((l) => l!.y).reduce((a, b) => a + b) / torso.length;
               center = Offset(cx, cy);
@@ -822,7 +847,7 @@ class _CameraScreenState extends State<CameraScreen> with WidgetsBindingObserver
       target = tg;
       fastMove = fast;
       tracker.profile = fast ? esporteProfile : vlogProfile;
-      tracker.yTarget = (tg == TrackTarget.rosto || tg == TrackTarget.grupo) ? -0.2 : 0;
+      tracker.yTarget = (tg == TrackTarget.rosto || tg == TrackTarget.grupo || tg == TrackTarget.corpo) ? -0.2 : 0;
       aim
         ..profile = fast ? aimEsporte : aimVlog
         ..yTarget = tracker.yTarget
@@ -977,7 +1002,12 @@ class _CameraScreenState extends State<CameraScreen> with WidgetsBindingObserver
       content: Text(m),
       duration: const Duration(seconds: 2),
       behavior: SnackBarBehavior.floating,
-      width: 360,
+      // no alto da tela: embaixo ele cobria o disparador e os modos (teste ao vivo)
+      margin: EdgeInsets.only(
+        bottom: math.max(16.0, MediaQuery.of(context).size.height - 150),
+        left: 40,
+        right: 40,
+      ),
     ));
   }
 
@@ -1198,7 +1228,11 @@ class _CameraScreenState extends State<CameraScreen> with WidgetsBindingObserver
               ],
             ),
           ),
-          TextButton(onPressed: () => _endSweep('Varredura parada'), child: const Text('Parar')),
+          FilledButton(
+            style: FilledButton.styleFrom(backgroundColor: Colors.redAccent, minimumSize: const Size(84, 40)),
+            onPressed: () => _endSweep('Varredura parada'),
+            child: const Text('Parar'),
+          ),
         ],
       ),
     );
@@ -1422,6 +1456,10 @@ class _CameraScreenState extends State<CameraScreen> with WidgetsBindingObserver
   Future<void> _toggleTorch() async {
     final c = ctrl;
     if (c == null) return;
+    if (_isFront) {
+      _toast('A câmera frontal não tem lanterna');
+      return;
+    }
     try {
       await c.setFlashMode(torch ? FlashMode.off : FlashMode.torch);
       setState(() => torch = !torch);
@@ -2043,6 +2081,13 @@ class _CameraScreenState extends State<CameraScreen> with WidgetsBindingObserver
                 DjiStat(label: 'Rolagem', value: deg(gimbal.roll)),
               ]),
               const SizedBox(height: 12),
+              DjiBigButton(
+                label: (gimbal.direction ?? 1) == 0 ? 'Celular na vertical' : 'Celular na horizontal',
+                icon: Icons.screen_rotation,
+                color: const Color(0x33FFFFFF),
+                onTap: () => gimbal.sendStateCmd(switchDirection: true),
+              ),
+              const SizedBox(height: 8),
               Row(children: [
                 Expanded(child: DjiBigButton(label: 'Centralizar', icon: Icons.center_focus_strong, onTap: _recenter)),
                 const SizedBox(width: 8),
