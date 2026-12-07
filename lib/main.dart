@@ -11,6 +11,7 @@ import 'package:google_mlkit_object_detection/google_mlkit_object_detection.dart
 import 'package:google_mlkit_pose_detection/google_mlkit_pose_detection.dart';
 import 'package:open_filex/open_filex.dart';
 import 'package:permission_handler/permission_handler.dart';
+import 'package:sensors_plus/sensors_plus.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import 'gimbal.dart';
@@ -178,7 +179,34 @@ class _CameraScreenState extends State<CameraScreen> with WidgetsBindingObserver
     WidgetsBinding.instance.addObserver(this);
     gimbal.addListener(_refresh);
     HardwareKeyboard.instance.addHandler(_onKey);
+    _startLevel();
     _init();
+  }
+
+  // Nível pelo sensor do próprio celular: o do gimbal muda de referência quando
+  // ele gira o celular para a horizontal (marcava ~7° com a imagem reta).
+  StreamSubscription<AccelerometerEvent>? _accSub;
+  double? _phoneRoll;
+  DateTime _levelPaint = DateTime(0);
+
+  void _startLevel() {
+    try {
+      _accSub = accelerometerEventStream(samplingPeriod: SensorInterval.uiInterval).listen((e) {
+        if (math.sqrt(e.x * e.x + e.y * e.y) < 3) {
+          _phoneRoll = null; // apontado muito para cima/baixo: sem leitura confiável
+          return;
+        }
+        final g = math.atan2(e.x, e.y) * 180 / math.pi;
+        final r = -(g - (g / 90).round() * 90); // desvio do retrato/paisagem mais próximo
+        final prev = _phoneRoll;
+        _phoneRoll = prev == null ? r : prev * 0.8 + r * 0.2;
+        final now = DateTime.now();
+        if (mounted && now.difference(_levelPaint).inMilliseconds > 120) {
+          _levelPaint = now;
+          setState(() {});
+        }
+      }, onError: (_) {});
+    } catch (_) {}
   }
 
   int? _lastDir;
@@ -241,6 +269,7 @@ class _CameraScreenState extends State<CameraScreen> with WidgetsBindingObserver
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
     HardwareKeyboard.instance.removeHandler(_onKey);
+    _accSub?.cancel();
     tick?.cancel();
     uiTimer?.cancel();
     focusHide?.cancel();
@@ -1528,7 +1557,7 @@ class _CameraScreenState extends State<CameraScreen> with WidgetsBindingObserver
           final size = box.biggest;
           final mb = mainBox;
           final r = (tracking && mb != null && imgSize != null) ? _toScreen(mb, size) : null;
-          final roll = gimbal.roll;
+          final roll = _phoneRoll ?? gimbal.roll;
           return Stack(
             fit: StackFit.expand,
             children: [
@@ -1579,7 +1608,7 @@ class _CameraScreenState extends State<CameraScreen> with WidgetsBindingObserver
                   ),
                 ),
               ),
-              if (showLevel && !cleanMode && gimbal.connected && roll != null)
+              if (showLevel && !cleanMode && roll != null)
                 IgnorePointer(child: CustomPaint(painter: LevelPainter(roll))),
               if (_drawRect != null)
                 Positioned.fromRect(
