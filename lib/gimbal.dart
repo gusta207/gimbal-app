@@ -60,14 +60,16 @@ class Gimbal extends ChangeNotifier {
 
   /// Comando de POSIÇÃO (usado pelos modelos do app original): vai até os ângulos
   /// (graus) na velocidade dada. Unidade da velocidade ainda desconhecida (o app usa 6000–10000).
-  void sendAngle({int yaw = 0, int pitch = 0, int roll = 0, int speed = 6000, int mode = 0}) {
+  /// Modo 15 (o dos templates do app original): vai até o ângulo e continua
+  /// aceitando velocidade depois. O modo 0 trava a velocidade até destravar.
+  void sendAngle({int yaw = 0, int pitch = 0, int roll = 0, int speed = 6000, int mode = 15}) {
     var x = speed & 0xFFFF;
     x |= ((pitch * 5) & 0x7FFF) << 17;
     x |= ((roll * 5) & 0x7FFF) << 33;
     x |= ((yaw * 5) & 0x7FFF) << 49;
     final payload = [for (var i = 0; i < 8; i++) (x >> (8 * i)) & 0xFF, mode & 0xFF];
     AppLog.add('GIMBAL', 'Comando de posição: giro $yaw° incl. $pitch° rol. $roll° vel $speed modo $mode');
-    positionUsed = true;
+    positionUsed = mode != 15;
     _sendPacket([0x48, 0x0D, 0x02, ...payload]);
   }
 
@@ -78,37 +80,15 @@ class Gimbal extends ChangeNotifier {
 
   Future<bool> resumeSpeed() async {
     if (_write == null) return false;
+    if (!positionUsed) return true;
+    // Descoberto ao vivo (v0.28): depois de uma posição no modo 0 o M01 ignora a
+    // velocidade; uma posição "fique aqui" no modo 15 destrava na hora.
+    final y = yaw, p = pitch;
+    if (y != null && p != null) sendAngle(yaw: y.round(), pitch: p.round(), speed: 3000, mode: 15);
     positionUsed = false;
-    for (var i = 0; i < 2; i++) {
-      await _send(_wrap([0x48, 0x04, 0x00, 0x04]));
-      await Future.delayed(const Duration(milliseconds: 150));
-    }
-    final y0 = yawUnwrapped;
-    for (var i = 0; i < 6; i++) {
-      sendSpeed(179, 128);
-      await Future.delayed(const Duration(milliseconds: 60));
-    }
-    sendSpeed(128, 128);
-    await Future.delayed(const Duration(milliseconds: 400));
-    final y1 = yawUnwrapped;
-    final moved = y0 != null && y1 != null && (y1 - y0).abs() > 1.5;
-    // desfaz o toque
-    for (var i = 0; i < 6; i++) {
-      sendSpeed(77, 128);
-      await Future.delayed(const Duration(milliseconds: 60));
-    }
-    sendSpeed(128, 128);
-    if (moved) {
-      AppLog.add('GIMBAL', 'Voltou a obedecer a velocidade só com o "olá" (andou ${(y1 - y0).abs().toStringAsFixed(1)}°)');
-      return true;
-    }
-    AppLog.add('GIMBAL', 'Ainda ignorando a velocidade depois do comando de posição: reconectando');
-    await reconnect();
-    for (var i = 0; i < 40 && !connected; i++) {
-      await Future.delayed(const Duration(milliseconds: 200));
-    }
-    await Future.delayed(const Duration(milliseconds: 700)); // espera o "olá" da conexão
-    return connected;
+    await Future.delayed(const Duration(milliseconds: 300));
+    AppLog.add('GIMBAL', 'Destravado com posição no modo 15');
+    return true;
   }
 
   /// Toque curto de velocidade para um lado e volta. Retorna quanto o giro andou.
