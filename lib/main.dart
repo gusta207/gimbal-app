@@ -699,18 +699,16 @@ class _CameraScreenState extends State<CameraScreen> with WidgetsBindingObserver
         _endSweep('Gimbal desconectou: varredura parada');
         return;
       }
-      final p = sw.step(dt);
+      // o próprio gimbal faz o movimento (comando de posição); aqui só acompanha
+      sw.tick();
       if (sw.done) {
         _endSweep('Varredura concluída');
         return;
       }
-      lastPan = 128 + (p * 127).round();
-      lastTilt = 128;
-      gimbal.sendSpeed(lastPan, lastTilt);
       if (++_sweepUi % 4 == 0 && mounted) setState(() {});
       AppLog.throttled('sweep', const Duration(seconds: 2), 'VARREDURA',
           '${(sw.progress * 100).round()}% passada ${sw.passes + 1} giro ${gimbal.yawUnwrapped?.toStringAsFixed(0)}° '
-              'atraso ${sw.lastErr.toStringAsFixed(1)}° pan $lastPan');
+              'falta ${sw.lastErr.toStringAsFixed(1)}° a ${sw.speedDps.toStringAsFixed(1)}°/s');
       return;
     }
 
@@ -1113,6 +1111,7 @@ class _CameraScreenState extends State<CameraScreen> with WidgetsBindingObserver
     final progress = ValueNotifier<(String, double)>(('Preparando...', 0));
     final cal = Calibrator(gimbal, (s, p) => progress.value = (s, p));
     setState(() => calibrating = true);
+    if (gimbal.positionUsed) await gimbal.resumeSpeed(); // depois do comando de posição ele pode ignorar a velocidade
     AppLog.add('CALIB', 'Calibração iniciada');
     showDialog(
       context: context,
@@ -1200,11 +1199,7 @@ class _CameraScreenState extends State<CameraScreen> with WidgetsBindingObserver
       _toast('Conecte o gimbal primeiro');
       return false;
     }
-    if (!calib.valid || calib.panRate <= 5) {
-      _toast('Calibre o gimbal antes (ícone do gimbal → Calibrar)');
-      return false;
-    }
-    return true;
+    return true; // a varredura usa o comando de posição: não precisa de calibração
   }
 
   Future<void> _startSweepChecked() async {
@@ -1285,16 +1280,24 @@ class _CameraScreenState extends State<CameraScreen> with WidgetsBindingObserver
   Future<void> _endSweep(String msg) async {
     if (sweep == null) return;
     AppLog.add('VARREDURA', '$msg (giro ${gimbal.yawUnwrapped?.toStringAsFixed(0)}°)');
-    setState(() => sweep = null);
+    final wasDone = sweep!.done;
+    setState(() {
+      sweep = null;
+      calibrating = true; // o laço de controle espera o gimbal voltar ao normal
+    });
     idleSends = 0;
-    for (var i = 0; i < 3; i++) {
-      gimbal.sendSpeed(128, 128);
+    final y = gimbal.yaw, pt = gimbal.pitch;
+    if (!wasDone && y != null && pt != null) {
+      gimbal.sendAngle(yaw: y.round(), pitch: pt.round(), speed: 3000); // para onde está
+      await Future.delayed(const Duration(milliseconds: 400));
     }
     if (_sweepRecording && recording) await _stopRecording();
     _sweepRecording = false;
     if (_sweepLocked && aeAfLocked) await _toggleLock();
     _sweepLocked = false;
     _toast(msg);
+    await gimbal.resumeSpeed();
+    if (mounted) setState(() => calibrating = false);
   }
 
   /// Testa o comando de posição descoberto no app original ("vá para X graus").
@@ -1321,9 +1324,7 @@ class _CameraScreenState extends State<CameraScreen> with WidgetsBindingObserver
         AppLog.add('TESTE', '${i * 0.75}s depois de pedir 0°: ${a()}');
       }
     } finally {
-      for (var i = 0; i < 3; i++) {
-        gimbal.sendSpeed(128, 128);
-      }
+      await gimbal.resumeSpeed();
       if (mounted) setState(() => calibrating = false);
     }
     _toast('Teste concluído: me mande o log');
@@ -1342,6 +1343,7 @@ class _CameraScreenState extends State<CameraScreen> with WidgetsBindingObserver
     _toast('Centralizando');
     await Future.delayed(const Duration(milliseconds: 2500));
     AppLog.add('GIMBAL', 'Centralizar; depois: giro ${gimbal.yaw?.toStringAsFixed(1)}° incl. ${gimbal.pitch?.toStringAsFixed(1)}°');
+    await gimbal.resumeSpeed();
     if (mounted) setState(() => calibrating = false);
   }
 
