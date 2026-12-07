@@ -217,12 +217,15 @@ class _CameraScreenState extends State<CameraScreen> with WidgetsBindingObserver
     if (b == 'gravar') {
       _shutter();
     } else if (b == 'gatilho') {
+      // M01 (teste v0.38): ao apertar manda 15 (gatilho pressionado — o próprio
+      // gimbal trava enquanto segura) e, ao soltar, 1/2/3 = número de toques
+      if (v == 15) return;
       if (v == 2) {
         _recenter(); // 2 toques: centraliza
       } else if (v == 3) {
         _switchCamera(); // 3 toques: troca a câmera (a confirmar no M01)
       } else {
-        // 1 toque (o M01 manda 15): liga/desliga o rastreio de rosto
+        // 1 toque: liga/desliga o rastreio de rosto
         final on = !tracking;
         _setTarget(on ? TrackTarget.rosto : TrackTarget.off, fastMove);
         _toast(on ? 'Rastreio de rosto ligado' : 'Rastreio desligado');
