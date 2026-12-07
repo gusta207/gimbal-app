@@ -62,15 +62,38 @@ class Gimbal extends ChangeNotifier {
   /// (graus) na velocidade dada. Unidade da velocidade ainda desconhecida (o app usa 6000–10000).
   /// Modo 15 (o dos templates do app original): vai até o ângulo e continua
   /// aceitando velocidade depois. O modo 0 trava a velocidade até destravar.
-  void sendAngle({int yaw = 0, int pitch = 0, int roll = 0, int speed = 6000, int mode = 15}) {
+  void sendAngle({int yaw = 0, int pitch = 0, double? roll, int speed = 6000, int mode = 15}) {
+    final r = roll ?? rollTrim; // ajuste fino do horizonte vai em todo comando de posição
     var x = speed & 0xFFFF;
     x |= ((pitch * 5) & 0x7FFF) << 17;
-    x |= ((roll * 5) & 0x7FFF) << 33;
+    x |= ((r * 5).round() & 0x7FFF) << 33;
     x |= ((yaw * 5) & 0x7FFF) << 49;
     final payload = [for (var i = 0; i < 8; i++) (x >> (8 * i)) & 0xFF, mode & 0xFF];
-    AppLog.add('GIMBAL', 'Comando de posição: giro $yaw° incl. $pitch° rol. $roll° vel $speed modo $mode');
+    AppLog.add('GIMBAL', 'Comando de posição: giro $yaw° incl. $pitch° rol. ${r.toStringAsFixed(1)}° vel $speed modo $mode');
     positionUsed = mode != 15;
     _sendPacket([0x48, 0x0D, 0x02, ...payload]);
+  }
+
+  /// Ajuste fino do horizonte (rolagem), em graus. Salvo no celular.
+  double rollTrim = 0;
+
+  Future<void> loadRollTrim() async {
+    final p = await SharedPreferences.getInstance();
+    rollTrim = p.getDouble('roll_trim') ?? 0;
+  }
+
+  /// Muda o ajuste e manda o gimbal aplicar agora (posição "fique aqui" no modo 15).
+  Future<void> setRollTrim(double v) async {
+    rollTrim = (v * 5).round() / 5; // passos de 0,2°
+    rollTrim = rollTrim.clamp(-10.0, 10.0).toDouble();
+    final p = await SharedPreferences.getInstance();
+    await p.setDouble('roll_trim', rollTrim);
+    final y = yaw, pt = pitch;
+    if (_write != null && y != null && pt != null) {
+      sendAngle(yaw: y.round(), pitch: pt.round(), speed: 2000, mode: 15);
+    }
+    AppLog.add('GIMBAL', 'Ajuste do horizonte: ${rollTrim.toStringAsFixed(1)}° (rolagem lida ${roll?.toStringAsFixed(1)}°)');
+    notifyListeners();
   }
 
   /// Depois de um comando de posição o M01 passou a ignorar os comandos de
