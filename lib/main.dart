@@ -1037,6 +1037,15 @@ class _CameraScreenState extends State<CameraScreen> with WidgetsBindingObserver
                   },
                 ),
                 ListTile(
+                  leading: const Icon(Icons.terminal),
+                  title: const Text('Testes de comando (avançado)'),
+                  subtitle: const Text('Botões para mandar comandos ao gimbal e ver o resultado'),
+                  onTap: () {
+                    Navigator.pop(ctx);
+                    _openCmdTests();
+                  },
+                ),
+                ListTile(
                   leading: const Icon(Icons.science_outlined),
                   title: const Text('Teste: comando de posição'),
                   subtitle: const Text('Gira 30° e volta usando o comando do app original (veja o log)'),
@@ -1297,6 +1306,68 @@ class _CameraScreenState extends State<CameraScreen> with WidgetsBindingObserver
     _sweepLocked = false;
     _toast(msg);
     await gimbal.resumeSpeed();
+    if (mounted) setState(() => calibrating = false);
+  }
+
+  void _posHere(int mode, int speed, [int dYaw = 0]) {
+    final y = gimbal.yaw, p = gimbal.pitch;
+    if (y == null || p == null) return;
+    gimbal.sendAngle(yaw: y.round() + dYaw, pitch: p.round(), speed: speed, mode: mode);
+  }
+
+  /// Painel de experimentos: manda comandos soltos ao gimbal (o laço de controle fica quieto).
+  Future<void> _openCmdTests() async {
+    if (!gimbal.connected) {
+      _toast('Conecte o gimbal primeiro');
+      return;
+    }
+    _setTarget(TrackTarget.off, fastMove);
+    setState(() => calibrating = true);
+    AppLog.add('TESTE', 'Painel de testes aberto');
+    final tests = <(String, Future<void> Function())>[
+      ('Teste de velocidade', () async {
+        final d = await gimbal.speedProbe();
+        _toast('Velocidade: andou ${d?.toStringAsFixed(1) ?? '?'}°');
+      }),
+      ('Olá', () async => gimbal.hello()),
+      ('Pedir estado', () async => gimbal.requestState()),
+      ('Trocar modo', () async => gimbal.sendStateCmd(switchMode: 1)),
+      ('Trocar direção', () async => gimbal.sendStateCmd(switchDirection: true)),
+      ('Posição aqui (modo 0)', () async => _posHere(0, 3000)),
+      ('Posição aqui (modo 15)', () async => _posHere(15, 3000)),
+      ('Posição aqui (vel 0)', () async => _posHere(0, 0)),
+      ('Posição +20° (modo 15)', () async => _posHere(15, 3000, 20)),
+      ('Parar (velocidade 128)', () async {
+        for (var i = 0; i < 3; i++) {
+          gimbal.sendSpeed(128, 128);
+        }
+      }),
+      ('Reconectar', () async => gimbal.reconnect()),
+    ];
+    await showModalBottomSheet(
+      context: context,
+      backgroundColor: painel,
+      builder: (ctx) => SafeArea(
+        child: Padding(
+          padding: const EdgeInsets.all(12),
+          child: Wrap(
+            spacing: 8,
+            runSpacing: 8,
+            children: [
+              for (final t in tests)
+                FilledButton.tonal(
+                  onPressed: () async {
+                    AppLog.add('TESTE', 'Botão: ${t.$1}');
+                    await t.$2();
+                  },
+                  child: Text(t.$1),
+                ),
+            ],
+          ),
+        ),
+      ),
+    );
+    AppLog.add('TESTE', 'Painel de testes fechado');
     if (mounted) setState(() => calibrating = false);
   }
 
