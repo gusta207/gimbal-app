@@ -35,6 +35,11 @@ jobs:
           cat analise.txt
           { echo '## Verificação do código'; echo '```'; cat analise.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
 
+      - name: Assinatura fixa (permite atualizar sem desinstalar)
+        run: |
+          mkdir -p ~/.android
+          cp tool/debug.keystore ~/.android/debug.keystore
+
       - name: Compilar APK
         run: flutter build apk --release
 
