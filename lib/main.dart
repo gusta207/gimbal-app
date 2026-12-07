@@ -178,6 +178,7 @@ class _CameraScreenState extends State<CameraScreen> with WidgetsBindingObserver
     super.initState();
     WidgetsBinding.instance.addObserver(this);
     gimbal.addListener(_refresh);
+    gimbal.onButton = _onGimbalButton;
     HardwareKeyboard.instance.addHandler(_onKey);
     _startLevel();
     _init();
@@ -207,6 +208,26 @@ class _CameraScreenState extends State<CameraScreen> with WidgetsBindingObserver
         }
       }, onError: (_) {});
     } catch (_) {}
+  }
+
+  /// Botões físicos do gimbal (chegam pelo estado, não como tecla).
+  void _onGimbalButton(String b, int v) {
+    AppLog.add('BOTAO', 'Gimbal: $b $v');
+    if (!mounted) return;
+    if (b == 'gravar') {
+      _shutter();
+    } else if (b == 'gatilho') {
+      if (v == 2) {
+        _recenter(); // 2 toques: centraliza
+      } else if (v == 3) {
+        _switchCamera(); // 3 toques: troca a câmera (a confirmar no M01)
+      } else {
+        // 1 toque (o M01 manda 15): liga/desliga o rastreio de rosto
+        final on = !tracking;
+        _setTarget(on ? TrackTarget.rosto : TrackTarget.off, fastMove);
+        _toast(on ? 'Rastreio de rosto ligado' : 'Rastreio desligado');
+      }
+    }
   }
 
   int? _lastDir;
