@@ -47,6 +47,9 @@ class AimTracker {
 
   final _x = _Ax(), _y = _Ax();
   DateTime _lastSeen = DateTime.fromMillisecondsSinceEpoch(0);
+  int _jumpCount = 0;
+  double? _jumpX, _jumpY;
+  int rejected = 0; // detecções ignoradas pelo filtro de pulos (log)
 
   /// Altura onde o alvo deve ficar na tela (-1 topo, 0 meio).
   double yTarget = 0;
@@ -126,7 +129,7 @@ class AimTracker {
   void onDetect(double nx, double ny, DateTime frameTime) {
     final a = g.angleAt(frameTime);
     if (a == null) return;
-    _lastSeen = DateTime.now();
+    final gap = DateTime.now().difference(_lastSeen).inMilliseconds;
     // trocou de câmera: descobre a direção de novo
     if (_lastFront != front) {
       _lastFront = front;
@@ -164,6 +167,28 @@ class AimTracker {
     }
     final wx = a.yaw + _sx * nx * _halfX;
     final wy = a.pitch + _sy * (ny - yTarget) * _halfY;
+    // filtro de "pulos": um rosto que aparece longe demais da pessoa (rosto falso
+    // numa luz, num quadro...) só vale se repetir no mesmo lugar por 3 quadros.
+    // No log da v0.26 um rosto falso a +35° levou a inclinação até o limite.
+    final mx = _x.meas, my = _y.meas;
+    if (mx != null && my != null && gap < 1500) {
+      final far = (wx - mx).abs() > 18 || (wy - my).abs() > 14;
+      if (far) {
+        final jx = _jumpX, jy = _jumpY;
+        final same = jx != null && jy != null && (wx - jx).abs() < 6 && (wy - jy).abs() < 6;
+        _jumpCount = same ? _jumpCount + 1 : 1;
+        _jumpX = wx;
+        _jumpY = wy;
+        if (_jumpCount < 3) {
+          rejected++;
+          return;
+        }
+      }
+    }
+    _jumpCount = 0;
+    _jumpX = null;
+    _jumpY = null;
+    _lastSeen = DateTime.now();
     _feed(_x, wx);
     _feed(_y, wy.clamp(_pitchMin, _pitchMax).toDouble());
   }
@@ -250,5 +275,6 @@ class AimTracker {
       'agora ${g.yawUnwrapped?.toStringAsFixed(0) ?? '-'}°/${g.pitch?.toStringAsFixed(0) ?? '-'}° '
       'pessoa ${_x.meas?.toStringAsFixed(0) ?? '-'}°/${_y.meas?.toStringAsFixed(0) ?? '-'}° '
       '${following ? 'seguindo' : 'parado'} vel ${_x.v.toStringAsFixed(0)}/${_y.v.toStringAsFixed(0)}°/s '
-      'dir ${_signX > 0 ? '+' : '-'}${_signXSure ? '' : '?'}/${_signY > 0 ? '+' : '-'}${_signYSure ? '' : '?'}';
+      'dir ${_signX > 0 ? '+' : '-'}${_signXSure ? '' : '?'}/${_signY > 0 ? '+' : '-'}${_signYSure ? '' : '?'} '
+      'pulos ignorados $rejected';
 }
