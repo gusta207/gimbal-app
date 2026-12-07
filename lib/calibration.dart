@@ -18,6 +18,7 @@ class Calib {
   int tiltDir; // +1: tilt > 128 aumenta a inclinação lida do gimbal
   bool exclusive; // o gimbal só obedece um eixo por vez (giro OU inclinação)
   Map<double, double> panTable; // comando (0..1) -> graus/s medidos no giro
+  Map<double, double> tiltTable; // idem inclinação
   bool valid;
 
   Calib({
@@ -30,20 +31,24 @@ class Calib {
     this.tiltDir = 0,
     this.exclusive = true,
     Map<double, double>? panTable,
+    Map<double, double>? tiltTable,
     this.valid = false,
-  }) : panTable = panTable ?? {};
+  })  : panTable = panTable ?? {},
+        tiltTable = tiltTable ?? {};
 
   /// Comando (0..1) para girar a [degps] graus/s, usando a tabela medida
   /// (ou a reta mínimo + rapidez, se a tabela não existir).
-  double cmdForRate(double degps) {
+  double cmdForRate(double degps, {bool tilt = false}) {
     if (degps <= 0) return 0;
-    final ks = panTable.keys.toList()..sort();
+    final table = tilt ? tiltTable : panTable;
+    final slope = tilt ? tiltRate : panRate;
+    final ks = table.keys.toList()..sort();
     if (ks.length >= 3) {
       // tabela "sempre crescente" (o motor às vezes mede menos numa velocidade maior)
       final pts = <(double, double)>[(0.0, 0.0)];
       var best = 0.0;
       for (final k in ks) {
-        final r = panTable[k]!;
+        final r = table[k]!;
         if (r > best + 0.3) {
           best = r;
           pts.add((k, r));
@@ -55,11 +60,19 @@ class Calib {
         if (degps <= r1) return s0 + (s1 - s0) * (degps - r0) / (r1 - r0);
       }
       final (sl, rl) = pts.last;
-      final extra = panRate > 5 ? (degps - rl) / panRate : 0.0;
+      final extra = slope > 5 ? (degps - rl) / slope : 0.0;
       return (sl + extra).clamp(0.0, 0.9).toDouble();
     }
-    return (panMin + degps / (panRate > 5 ? panRate : 140)).clamp(0.0, 0.9).toDouble();
+    return ((tilt ? tiltMin : panMin) + degps / (slope > 5 ? slope : 140)).clamp(0.0, 0.9).toDouble();
   }
+
+  /// O eixo tem tabela medida (3+ velocidades)?
+  bool hasTable({bool tilt = false}) => (tilt ? tiltTable : panTable).length >= 3;
+
+  static Map<double, double> _readTable(SharedPreferences p, String key) => {
+        for (final s in p.getStringList(key) ?? const <String>[])
+          if (s.split(':').length == 2) double.parse(s.split(':')[0]): double.parse(s.split(':')[1]),
+      };
 
   static Future<Calib> load() async {
     final p = await SharedPreferences.getInstance();
@@ -73,10 +86,8 @@ class Calib {
       panDir: p.getInt('cal_panDir') ?? 0,
       tiltDir: p.getInt('cal_tiltDir') ?? 0,
       exclusive: p.getBool('cal_excl') ?? true,
-      panTable: {
-        for (final s in p.getStringList('cal_panTable') ?? const <String>[])
-          if (s.split(':').length == 2) double.parse(s.split(':')[0]): double.parse(s.split(':')[1]),
-      },
+      panTable: _readTable(p, 'cal_panTable'),
+      tiltTable: _readTable(p, 'cal_tiltTable'),
       valid: true,
     );
   }
@@ -93,6 +104,7 @@ class Calib {
     await p.setInt('cal_tiltDir', tiltDir);
     await p.setBool('cal_excl', exclusive);
     await p.setStringList('cal_panTable', [for (final e in panTable.entries) '${e.key}:${e.value}']);
+    await p.setStringList('cal_tiltTable', [for (final e in tiltTable.entries) '${e.key}:${e.value}']);
   }
 
   static Future<void> clear() async {
@@ -282,6 +294,7 @@ class Calibrator {
       c.tiltDir = tDir >= 0 ? 1 : -1;
       c.tiltMin = _minSpeed(tiltRates);
       c.tiltRate = _slope(tiltRates);
+      c.tiltTable = Map.of(tiltRates);
 
       // ---- os dois eixos ao mesmo tempo: ele obedece os dois? ----
       onProgress('Testando os dois eixos juntos...', 0.96);
