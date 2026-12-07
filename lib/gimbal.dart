@@ -67,8 +67,58 @@ class Gimbal extends ChangeNotifier {
     x |= ((yaw * 5) & 0x7FFF) << 49;
     final payload = [for (var i = 0; i < 8; i++) (x >> (8 * i)) & 0xFF, mode & 0xFF];
     AppLog.add('GIMBAL', 'Comando de posição: giro $yaw° incl. $pitch° rol. $roll° vel $speed modo $mode');
+    positionUsed = true;
     _sendPacket([0x48, 0x0D, 0x02, ...payload]);
   }
+
+  /// Depois de um comando de posição o M01 passou a ignorar os comandos de
+  /// velocidade até reconectar (log da v0.26). Aqui: repete o "olá", testa com
+  /// um toque curto para o lado e, se ainda não obedecer, reconecta sozinho.
+  bool positionUsed = false;
+
+  Future<bool> resumeSpeed() async {
+    if (_write == null) return false;
+    positionUsed = false;
+    for (var i = 0; i < 2; i++) {
+      await _send(_wrap([0x48, 0x04, 0x00, 0x04]));
+      await Future.delayed(const Duration(milliseconds: 150));
+    }
+    final y0 = yawUnwrapped;
+    for (var i = 0; i < 6; i++) {
+      sendSpeed(179, 128);
+      await Future.delayed(const Duration(milliseconds: 60));
+    }
+    sendSpeed(128, 128);
+    await Future.delayed(const Duration(milliseconds: 400));
+    final y1 = yawUnwrapped;
+    final moved = y0 != null && y1 != null && (y1 - y0).abs() > 1.5;
+    // desfaz o toque
+    for (var i = 0; i < 6; i++) {
+      sendSpeed(77, 128);
+      await Future.delayed(const Duration(milliseconds: 60));
+    }
+    sendSpeed(128, 128);
+    if (moved) {
+      AppLog.add('GIMBAL', 'Voltou a obedecer a velocidade só com o "olá" (andou ${(y1! - y0!).abs().toStringAsFixed(1)}°)');
+      return true;
+    }
+    AppLog.add('GIMBAL', 'Ainda ignorando a velocidade depois do comando de posição: reconectando');
+    await reconnect();
+    for (var i = 0; i < 40 && !connected; i++) {
+      await Future.delayed(const Duration(milliseconds: 200));
+    }
+    await Future.delayed(const Duration(milliseconds: 700)); // espera o "olá" da conexão
+    return connected;
+  }
+
+  /// Desconecta; a reconexão automática entra em seguida.
+  Future<void> reconnect() async {
+    try {
+      await device?.disconnect();
+    } catch (_) {}
+  }
+
+  final _batHist = <(DateTime, int)>[];
 
   void _parseState(List<int> d) {
     // 84 LEN 02 [dados...] chk ; dados lidos como número de 64 bits (little endian)
@@ -79,12 +129,17 @@ class Gimbal extends ChangeNotifier {
     }
     stateCount++;
     final raw = hex(d);
-    battery = (x >> 36) & 0xF;
+    // a bateria oscila com o esforço do motor (4→1→4 em segundos no log):
+    // mostra o maior valor do último minuto
+    final now = DateTime.now();
+    _batHist.add((now, (x >> 36) & 0xF));
+    _batHist.removeWhere((e) => now.difference(e.$1).inSeconds > 60);
+    battery = _batHist.map((e) => e.$2).reduce((a, b) => a > b ? a : b);
     gimbalMode = (x >> 24) & 0xF;
     direction = (x >> 32) & 0xF;
     if (raw != _lastStateRaw) {
       _lastStateRaw = raw;
-      AppLog.add('GIMBAL', 'Estado: bateria $battery, modo ${gimbalMode! < modeNames.length ? modeNames[gimbalMode!] : gimbalMode}, '
+      AppLog.add('GIMBAL', 'Estado: bateria ${(x >> 36) & 0xF} (mostrando $battery), modo ${gimbalMode! < modeNames.length ? modeNames[gimbalMode!] : gimbalMode}, '
           'direção $direction, botões gravar ${x & 0xF} M ${(x >> 4) & 0xF} gatilho ${(x >> 8) & 0xF} '
           'roda ${(x >> 12) & 0xF} [$raw]');
     }
