@@ -244,7 +244,9 @@ class _CameraScreenState extends State<CameraScreen> with WidgetsBindingObserver
       if (v == 2) {
         _recenter(); // 2 toques: centraliza
       } else if (v == 3) {
-        _switchCamera(); // 3 toques: troca a câmera (a confirmar no M01)
+        // 3 toques: o próprio gimbal faz o efeito "Spin" e grava sozinho
+        // (manda a tecla de gravar no começo e no fim) — o app só avisa
+        _toast('Efeito de giro do gimbal');
       } else {
         // 1 toque: liga/desliga o rastreio de rosto
         final on = !tracking;
@@ -255,8 +257,26 @@ class _CameraScreenState extends State<CameraScreen> with WidgetsBindingObserver
   }
 
   int? _lastDir;
+  Timer? _wheelTimer;
+
+  /// Roda do gimbal = zoom (como no app original): enquanto gira, aproxima/afasta.
+  void _wheelZoom() {
+    if (gimbal.wheel == 0 || _wheelTimer != null) return;
+    _wheelTimer = Timer.periodic(const Duration(milliseconds: 60), (t) {
+      final w = gimbal.wheel;
+      if (w == 0 || !mounted || ctrl == null) {
+        t.cancel();
+        _wheelTimer = null;
+        return;
+      }
+      final hi = maxZoom.clamp(minZoom, 10).toDouble();
+      final z = (zoom * (1 + w * 0.004)).clamp(minZoom, hi).toDouble();
+      if ((z - zoom).abs() > 0.004) _setZoom(z);
+    });
+  }
 
   void _refresh() {
+    _wheelZoom();
     // o gimbal gira o celular (botão M 2x ou "Girar celular"): a tela acompanha,
     // mesmo com a rotação automática do Android desligada
     final d = gimbal.direction;
@@ -314,6 +334,7 @@ class _CameraScreenState extends State<CameraScreen> with WidgetsBindingObserver
     WidgetsBinding.instance.removeObserver(this);
     HardwareKeyboard.instance.removeHandler(_onKey);
     _accSub?.cancel();
+    _wheelTimer?.cancel();
     tick?.cancel();
     uiTimer?.cancel();
     focusHide?.cancel();
