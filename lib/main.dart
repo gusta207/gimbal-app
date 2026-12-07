@@ -201,6 +201,7 @@ class _CameraScreenState extends State<CameraScreen> with WidgetsBindingObserver
     resIdx = prefs.getInt('res') ?? 1;
     fps = prefs.getInt('fps') ?? 30;
     calib = await Calib.load();
+    await gimbal.loadRollTrim();
     tracker.applyCalib(calib);
     aim.calib = calib;
     AppLog.add('CALIB', calib.valid ? 'Usando calibração: $calib' : 'Sem calibração (valores padrão)');
@@ -2020,6 +2021,22 @@ class _CameraScreenState extends State<CameraScreen> with WidgetsBindingObserver
                 ),
               ]),
               const SizedBox(height: 6),
+              Row(children: [
+                const Text('Horizonte', style: TextStyle(fontSize: 12, color: Colors.white70)),
+                const Spacer(),
+                IconButton(
+                  visualDensity: VisualDensity.compact,
+                  icon: const Icon(Icons.rotate_left, size: 20),
+                  onPressed: () => gimbal.setRollTrim(gimbal.rollTrim - 0.4),
+                ),
+                Text('${gimbal.rollTrim >= 0 ? '+' : ''}${gimbal.rollTrim.toStringAsFixed(1)}°',
+                    style: const TextStyle(fontSize: 14, fontWeight: FontWeight.w700)),
+                IconButton(
+                  visualDensity: VisualDensity.compact,
+                  icon: const Icon(Icons.rotate_right, size: 20),
+                  onPressed: () => gimbal.setRollTrim(gimbal.rollTrim + 0.4),
+                ),
+              ]),
               Wrap(runSpacing: 6, children: [
                 DjiStat(label: 'Giro', value: deg(gimbal.yaw)),
                 DjiStat(label: 'Inclinação', value: deg(gimbal.pitch)),
