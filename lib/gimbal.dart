@@ -99,7 +99,7 @@ class Gimbal extends ChangeNotifier {
     }
     sendSpeed(128, 128);
     if (moved) {
-      AppLog.add('GIMBAL', 'Voltou a obedecer a velocidade só com o "olá" (andou ${(y1! - y0!).abs().toStringAsFixed(1)}°)');
+      AppLog.add('GIMBAL', 'Voltou a obedecer a velocidade só com o "olá" (andou ${(y1 - y0).abs().toStringAsFixed(1)}°)');
       return true;
     }
     AppLog.add('GIMBAL', 'Ainda ignorando a velocidade depois do comando de posição: reconectando');
@@ -109,6 +109,39 @@ class Gimbal extends ChangeNotifier {
     }
     await Future.delayed(const Duration(milliseconds: 700)); // espera o "olá" da conexão
     return connected;
+  }
+
+  /// Toque curto de velocidade para um lado e volta. Retorna quanto o giro andou.
+  Future<double?> speedProbe() async {
+    final y0 = yawUnwrapped;
+    for (var i = 0; i < 6; i++) {
+      sendSpeed(179, 128);
+      await Future.delayed(const Duration(milliseconds: 60));
+    }
+    sendSpeed(128, 128);
+    await Future.delayed(const Duration(milliseconds: 400));
+    final y1 = yawUnwrapped;
+    for (var i = 0; i < 6; i++) {
+      sendSpeed(77, 128);
+      await Future.delayed(const Duration(milliseconds: 60));
+    }
+    sendSpeed(128, 128);
+    if (y0 == null || y1 == null) return null;
+    final d = y1 - y0;
+    AppLog.add('TESTE', 'Toque de velocidade: andou ${d.toStringAsFixed(1)}°');
+    return d;
+  }
+
+  Future<void> hello() async {
+    await _send(_wrap([0x48, 0x04, 0x00, 0x04]));
+    AppLog.add('TESTE', 'Olá enviado');
+  }
+
+  /// Comando de estado do app original: B0 bit0 = trocar direção, bit4 = pedir estado; B1 = trocar modo.
+  void sendStateCmd({bool getState = false, bool switchDirection = false, int switchMode = 0}) {
+    final b0 = (switchDirection ? 1 : 0) | (getState ? 0x10 : 0);
+    AppLog.add('TESTE', 'Comando de estado: b0=$b0 b1=$switchMode');
+    _sendPacket([0x48, 0x09, 0x10, b0, switchMode & 0xFF, 0, 0, 0]);
   }
 
   /// Desconecta; a reconexão automática entra em seguida.
