@@ -61,10 +61,13 @@ class AimTracker {
   static const _pitchMin = -30.0, _pitchMax = 38.0;
 
   /// Só funciona com calibração do giro e com os ângulos chegando do gimbal.
-  bool get ready => calib.valid && calib.panRate > 5 && g.connected && g.angleFresh;
+  // com a tabela medida a "rapidez" não importa (o motor do M01 satura em ~30°/s e
+  // a reta dava 5, o que desligava a mira à toa — teste ao vivo v0.31)
+  bool get _calibOk => calib.valid && (calib.panRate > 5 || calib.hasTable());
+  bool get ready => _calibOk && g.connected && g.angleFresh;
 
   /// Por que não está pronto (para o log).
-  String get notReadyReason => !calib.valid || calib.panRate <= 5
+  String get notReadyReason => !_calibOk
       ? 'sem calibração'
       : !g.connected
           ? 'gimbal desconectado'
