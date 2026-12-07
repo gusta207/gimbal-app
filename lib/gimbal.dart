@@ -38,6 +38,11 @@ class Gimbal extends ChangeNotifier {
   int? direction; // 0 paisagem / 1 retrato (a confirmar)
   int stateCount = 0;
   String? _lastStateRaw;
+
+  /// Botões do gimbal. Ele manda o estado na hora do aperto (teste ao vivo v0.37):
+  /// câmera = "gravar 1"; gatilho 1 toque = 15; gatilho 2 toques = 2. Roda e luz não aparecem.
+  void Function(String name, int value)? onButton;
+  final _prevBtn = <String, int>{};
   Timer? _statePoll;
 
   static const modeNames = ['Tudo segue', 'Giro segue', 'Travado', 'FPV', 'Spin', 'Giro segue+', 'Tudo segue+'];
@@ -155,6 +160,12 @@ class Gimbal extends ChangeNotifier {
     battery = _batHist.map((e) => e.$2).reduce((a, b) => a > b ? a : b);
     gimbalMode = (x >> 24) & 0xF;
     direction = (x >> 32) & 0xF;
+    final btns = {'gravar': x & 0xF, 'M': (x >> 4) & 0xF, 'gatilho': (x >> 8) & 0xF, 'roda': (x >> 12) & 0xF};
+    btns.forEach((k, v) {
+      final before = _prevBtn[k] ?? 0;
+      _prevBtn[k] = v;
+      if (v != 0 && before == 0 && stateCount > 1) onButton?.call(k, v);
+    });
     if (raw != _lastStateRaw) {
       _lastStateRaw = raw;
       AppLog.add('GIMBAL', 'Estado: bateria ${(x >> 36) & 0xF} (mostrando $battery), modo ${gimbalMode! < modeNames.length ? modeNames[gimbalMode!] : gimbalMode}, '
