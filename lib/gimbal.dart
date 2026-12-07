@@ -30,6 +30,66 @@ class Gimbal extends ChangeNotifier {
   double? pitch, roll, yaw;
   int angleCount = 0; // quantas leituras de ângulo chegaram (para a calibração)
   int angleGlitches = 0; // leituras descartadas por serem impossíveis
+
+  // ---- estado do gimbal (descoberto no app original: pacote tipo 2) ----
+  int? battery; // nível de bateria do gimbal: 0..4 (4 = 100%, igual ao app original)
+  int? get batteryPct => battery == null ? null : (battery! >= 4 ? 100 : battery! == 3 ? 75 : battery! == 2 ? 50 : 25);
+  int? gimbalMode; // 0 tudo segue, 1 só giro segue, 2 travado, 3 FPV, 4 spin, 5/6 "plus"
+  int? direction; // 0 paisagem / 1 retrato (a confirmar)
+  int stateCount = 0;
+  String? _lastStateRaw;
+  Timer? _statePoll;
+
+  static const modeNames = ['Tudo segue', 'Giro segue', 'Travado', 'FPV', 'Spin', 'Giro segue+', 'Tudo segue+'];
+  static const modeShort = ['AF', 'PF', 'AL', 'FPV', 'SPIN', 'PF+', 'AF+'];
+
+  /// Pede o estado (bateria, modo, botões). O app original faz isso a cada poucos segundos.
+  void requestState() {
+    // 48 09 10 [payload 5 bytes] chk ; payload[0] = switchDirection | getState<<4
+    _sendPacket([0x48, 0x09, 0x10, 0x10, 0x00, 0x00, 0x00, 0x00]);
+  }
+
+  /// Monta o checksum (xor dos bytes 1..n + primeiro byte de dados) e envia.
+  void _sendPacket(List<int> b) {
+    var x = 0;
+    for (var i = 1; i < b.length; i++) {
+      x ^= b[i];
+    }
+    _send(_wrap([...b, (x + b[3]) & 0xFF]));
+  }
+
+  /// Comando de POSIÇÃO (usado pelos modelos do app original): vai até os ângulos
+  /// (graus) na velocidade dada. Unidade da velocidade ainda desconhecida (o app usa 6000–10000).
+  void sendAngle({int yaw = 0, int pitch = 0, int roll = 0, int speed = 6000, int mode = 0}) {
+    var x = speed & 0xFFFF;
+    x |= ((pitch * 5) & 0x7FFF) << 17;
+    x |= ((roll * 5) & 0x7FFF) << 33;
+    x |= ((yaw * 5) & 0x7FFF) << 49;
+    final payload = [for (var i = 0; i < 8; i++) (x >> (8 * i)) & 0xFF, mode & 0xFF];
+    AppLog.add('GIMBAL', 'Comando de posição: giro $yaw° incl. $pitch° rol. $roll° vel $speed modo $mode');
+    _sendPacket([0x48, 0x0D, 0x02, ...payload]);
+  }
+
+  void _parseState(List<int> d) {
+    // 84 LEN 02 [dados...] chk ; dados lidos como número de 64 bits (little endian)
+    final p = d.sublist(3, d.length - 1);
+    var x = 0;
+    for (var i = 0; i < p.length && i < 8; i++) {
+      x |= (p[i] & 0xFF) << (8 * i);
+    }
+    stateCount++;
+    final raw = hex(d);
+    battery = (x >> 36) & 0xF;
+    gimbalMode = (x >> 24) & 0xF;
+    direction = (x >> 32) & 0xF;
+    if (raw != _lastStateRaw) {
+      _lastStateRaw = raw;
+      AppLog.add('GIMBAL', 'Estado: bateria $battery, modo ${gimbalMode! < modeNames.length ? modeNames[gimbalMode!] : gimbalMode}, '
+          'direção $direction, botões gravar ${x & 0xF} M ${(x >> 4) & 0xF} gatilho ${(x >> 8) & 0xF} '
+          'roda ${(x >> 12) & 0xF} [$raw]');
+    }
+    notifyListeners();
+  }
   int _rejectRun = 0;
   double? yawUnwrapped; // giro sem o salto de 180 para -180
   DateTime _angleAt = DateTime.fromMillisecondsSinceEpoch(0);
@@ -280,6 +340,12 @@ class Gimbal extends ChangeNotifier {
       await _send(_wrap([0x48, 0x04, 0x00, 0x04]));
       await Future.delayed(const Duration(milliseconds: 200));
     }
+    // estado (bateria, modo) a cada 3 s
+    _statePoll?.cancel();
+    requestState();
+    _statePoll = Timer.periodic(const Duration(seconds: 3), (_) {
+      if (_write != null) requestState();
+    });
   }
 
   void _onData(List<int> v) {
@@ -287,6 +353,10 @@ class Gimbal extends ChangeNotifier {
     if (received <= 5) AppLog.add('GIMBAL', 'Recebido: ${hex(v)}');
     var d = v;
     if (d.length > 3 && d[0] == 0x02 && d[1] == 0x08) d = d.sublist(3);
+    if (d.length >= 6 && d[0] == 0x84 && d[2] == 0x02) {
+      _parseState(d);
+      return;
+    }
     if (d.length >= 10 && d[0] == 0x84 && d[2] == 0x01) {
       int s16(int i) {
         final x = d[i] | (d[i + 1] << 8);

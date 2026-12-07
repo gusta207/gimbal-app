@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:math' as math;
 import 'dart:ui' show PlatformDispatcher;
 
 import 'package:camera/camera.dart';
@@ -15,8 +16,10 @@ import 'package:shared_preferences/shared_preferences.dart';
 import 'gimbal.dart';
 import 'tracker.dart';
 import 'aim.dart';
+import 'boxtrack.dart';
 import 'calibration.dart';
 import 'dji.dart';
+import 'sweep.dart';
 import 'log.dart';
 import 'widgets.dart';
 
@@ -121,6 +124,11 @@ class _CameraScreenState extends State<CameraScreen> with WidgetsBindingObserver
   String? lastPath;
 
   // tracking
+  final boxTrack = BoxTracker(); // modo Objeto: segue o quadrado desenhado
+  Rect? _pendingBox; // quadrado recém-desenhado (0..1 na imagem em pé), espera o próximo quadro
+  Rect? _drawRect; // quadrado sendo desenhado com o dedo (tela)
+  Offset? _dragStart;
+  int _odSkip = 0;
   int? trackId; // rosto ou objeto escolhido
   Rect? mainBox; // o que está sendo seguido
   List<Rect> otherBoxes = [];
@@ -129,7 +137,12 @@ class _CameraScreenState extends State<CameraScreen> with WidgetsBindingObserver
 
   // diagnóstico
   bool showDebug = false;
-  bool proOpen = false; // painel ISO / obturador / EV
+  String? _panel; // painel aberto: 'pro', 'mais', 'rastreio', 'gimbal'
+  bool get proOpen => _panel == 'pro';
+  bool cleanMode = false; // tela limpa: só o disparador
+  bool torch = false; // lanterna
+  bool showLevel = true; // nível do horizonte
+  bool sweepMode = false; // modo "Varredura" no seletor
   bool proManual = false;
   int? rotOffset; // correção de rotação que funcionou (graus)
   int rotTry = 0; // índice da rotação em teste
@@ -141,6 +154,10 @@ class _CameraScreenState extends State<CameraScreen> with WidgetsBindingObserver
   Timer? tick;
   bool _starting = false; // câmera sendo aberta
   bool calibrating = false;
+  SweepRun? sweep; // varredura em andamento
+  final sweepCfg = SweepConfig();
+  bool _sweepLocked = false, _sweepRecording = false;
+  int _sweepUi = 0;
   double? _roll0; // rolagem no começo do rastreio (para a trava de segurança)
   Calib calib = Calib();
   bool _loggedFormat = false;
@@ -180,6 +197,7 @@ class _CameraScreenState extends State<CameraScreen> with WidgetsBindingObserver
     invPan = prefs.getBool('invPan') ?? false;
     invTilt = prefs.getBool('invTilt') ?? false;
     showGrid = prefs.getBool('grid') ?? true;
+    showLevel = prefs.getBool('level') ?? true;
     resIdx = prefs.getInt('res') ?? 1;
     fps = prefs.getInt('fps') ?? 30;
     calib = await Calib.load();
@@ -328,6 +346,7 @@ class _CameraScreenState extends State<CameraScreen> with WidgetsBindingObserver
     if (recording || cams.length < 2) return;
     HapticFeedback.selectionClick();
     camIdx = (camIdx + 1) % cams.length;
+    torch = false;
     _clearTrack();
     rotOffset = null;
     rotTry = 0;
@@ -339,6 +358,7 @@ class _CameraScreenState extends State<CameraScreen> with WidgetsBindingObserver
     await p.setBool('invPan', invPan);
     await p.setBool('invTilt', invTilt);
     await p.setBool('grid', showGrid);
+    await p.setBool('level', showLevel);
     await p.setInt('res', resIdx);
     await p.setInt('fps', fps);
   }
@@ -353,18 +373,6 @@ class _CameraScreenState extends State<CameraScreen> with WidgetsBindingObserver
   }
 
   int _mm(double z) => (26 * z).round();
-
-  Future<void> _pickZoom() async {
-    final opts = <double>[if (minZoom <= 0.6) minZoom, 1, if (maxZoom >= 2) 2, if (maxZoom >= 4) 4];
-    final r = await pickOption<double>(
-        context, 'Lente', opts, (z) => '${_mm(z)}mm (${z < 1 ? '.5' : z.toStringAsFixed(0)}x)', zoom);
-    if (r == null) return;
-    zoom = r.clamp(minZoom, maxZoom).toDouble();
-    try {
-      await ctrl?.setZoomLevel(zoom);
-    } catch (_) {}
-    setState(() {});
-  }
 
   Future<void> _toggleLock() async {
     final c = ctrl;
@@ -532,13 +540,51 @@ class _CameraScreenState extends State<CameraScreen> with WidgetsBindingObserver
           }
         }
       case TrackTarget.objeto:
-        final objs = await objectDetector.processImage(input);
-        cands = [for (final o in objs) (o.boundingBox, o.trackingId)];
-        final pick = _pick(cands);
-        if (pick != null) {
-          main = pick.$1;
-          trackId = pick.$2;
-          others = [for (final c in cands) if (c.$1 != main) c.$1];
+        final w = img.width, h = img.height;
+        final stride = img.planes.length == 1 ? img.planes.first.bytesPerRow : w;
+        final wd = w.toDouble(), hd = h.toDouble();
+        final pend = _pendingBox;
+        if (pend != null) {
+          _pendingBox = null;
+          final ub = Rect.fromLTRB(pend.left * upright.width, pend.top * upright.height, pend.right * upright.width,
+              pend.bottom * upright.height);
+          boxTrack.start(bytes, w, h, stride, uprightToRaw(ub, deg, wd, hd));
+          AppLog.add('RASTREIO', 'Quadrado desenhado ${ub.width.round()}x${ub.height.round()} (rotação $deg°) → ${boxTrack.describe()}');
+        } else if (boxTrack.active) {
+          boxTrack.update(bytes, w, h, stride);
+        }
+        // o detector de objetos (a cada 3 quadros, ou quando perde) ajuda a reencontrar
+        if (!boxTrack.active || boxTrack.lostFrames > 0 || _odSkip++ % 3 == 0) {
+          final objs = await objectDetector.processImage(input);
+          cands = [for (final o in objs) (o.boundingBox, o.trackingId)];
+        }
+        final bt = boxTrack.box;
+        if (bt == null) {
+          others = [for (final c in cands) c.$1]; // mostra o que achou: dá para tocar em um
+        } else {
+          if (boxTrack.lostFrames > 0) {
+            final ub = rawToUpright(bt, deg, wd, hd);
+            (Rect, int?)? best;
+            var bestIou = 0.0;
+            for (final c in cands) {
+              final v = iou(c.$1, ub);
+              if (v > bestIou) {
+                bestIou = v;
+                best = c;
+              }
+            }
+            if (best != null && bestIou > 0.3) {
+              boxTrack.start(bytes, w, h, stride, uprightToRaw(best.$1, deg, wd, hd));
+              AppLog.throttled('reancora', const Duration(seconds: 2), 'RASTREIO', 'Reencontrei o alvo pelo detector');
+            }
+          }
+          final nb = boxTrack.box;
+          if (nb != null && boxTrack.lostFrames == 0) {
+            main = rawToUpright(nb, deg, wd, hd);
+          } else if (boxTrack.lostFrames == 60) {
+            AppLog.add('RASTREIO', 'Alvo perdido (${boxTrack.describe()})');
+            _toast('Perdi o alvo: desenhe o quadrado de novo');
+          }
         }
     }
 
@@ -595,6 +641,8 @@ class _CameraScreenState extends State<CameraScreen> with WidgetsBindingObserver
 
   void _clearTrack() {
     trackId = null;
+    boxTrack.reset();
+    _pendingBox = null;
     mainBox = null;
     otherBoxes = [];
     candidates = [];
@@ -612,6 +660,10 @@ class _CameraScreenState extends State<CameraScreen> with WidgetsBindingObserver
       for (final c in candidates) {
         if (c.$1.inflate(40).contains(p)) {
           HapticFeedback.mediumImpact();
+          if (target == TrackTarget.objeto) {
+            final r = c.$1;
+            _pendingBox = Rect.fromLTRB(r.left / s.width, r.top / s.height, r.right / s.width, r.bottom / s.height);
+          }
           setState(() => trackId = c.$2);
           _toast(target == TrackTarget.objeto ? 'Seguindo este objeto' : 'Seguindo esta pessoa');
           return;
@@ -639,6 +691,28 @@ class _CameraScreenState extends State<CameraScreen> with WidgetsBindingObserver
     final dt = now.difference(lastTick).inMicroseconds / 1e6;
     lastTick = now;
     if (calibrating) return; // a calibração controla o gimbal sozinha
+
+    // varredura de horizonte: ela controla o giro sozinha
+    final sw = sweep;
+    if (sw != null) {
+      if (!gimbal.connected) {
+        _endSweep('Gimbal desconectou: varredura parada');
+        return;
+      }
+      final p = sw.step(dt);
+      if (sw.done) {
+        _endSweep('Varredura concluída');
+        return;
+      }
+      lastPan = 128 + (p * 127).round();
+      lastTilt = 128;
+      gimbal.sendSpeed(lastPan, lastTilt);
+      if (++_sweepUi % 4 == 0 && mounted) setState(() {});
+      AppLog.throttled('sweep', const Duration(seconds: 2), 'VARREDURA',
+          '${(sw.progress * 100).round()}% passada ${sw.passes + 1} giro ${gimbal.yawUnwrapped?.toStringAsFixed(0)}° '
+              'atraso ${sw.lastErr.toStringAsFixed(1)}° pan $lastPan');
+      return;
+    }
 
     // segurança: se o celular inclinar demais ou tombar de lado, desliga o rastreio
     final sp = gimbal.pitch, sr = gimbal.roll;
@@ -731,6 +805,7 @@ class _CameraScreenState extends State<CameraScreen> with WidgetsBindingObserver
               'pan $lastPan tilt $lastTilt atraso IA ${_latN == 0 ? '-' : '${_latSum ~/ _latN}ms'} '
               'G ${tracker.gx.toStringAsFixed(2)}/${tracker.gy.toStringAsFixed(2)} '
               '${tracker.settled ? 'centralizado' : 'corrigindo'} travas ${tracker.stalls} '
+              '${target == TrackTarget.objeto ? '${boxTrack.describe()} ' : ''}'
               'enviados ${gimbal.sent} recebidos ${gimbal.received} '
               'ângulo ${gimbal.pitch?.toStringAsFixed(0) ?? '-'}°/${gimbal.yaw?.toStringAsFixed(0) ?? '-'}° '
               'câmera ${_isFront ? 'frontal' : 'traseira'}${invPan ? ' invPan' : ''}${invTilt ? ' invTilt' : ''}');
@@ -741,7 +816,7 @@ class _CameraScreenState extends State<CameraScreen> with WidgetsBindingObserver
     _latN = 0;
   }
 
-  void _setTarget(TrackTarget tg, bool fast) {
+  void _setTarget(TrackTarget tg, bool fast, {bool quiet = false}) {
     HapticFeedback.selectionClick();
     AppLog.add('RASTREIO', 'Alvo: ${trackTargetName(tg)}, ${fast ? 'esporte' : 'vlog'}');
     setState(() {
@@ -755,30 +830,26 @@ class _CameraScreenState extends State<CameraScreen> with WidgetsBindingObserver
         ..reset();
       _clearTrack();
     });
-    if (tg == TrackTarget.objeto) _toast('Toque no objeto que você quer seguir');
+    if (tg == TrackTarget.objeto && !quiet) _toast('Arraste o dedo desenhando um quadrado em volta do que quer seguir');
   }
 
-  void _openTrackSheet() {
-    showModalBottomSheet(
-      context: context,
-      backgroundColor: painel,
-      builder: (ctx) => TrackSheet(
-        target: target,
-        fast: fastMove,
-        onChanged: (tg, fast) {
-          final changedTarget = tg != target;
-          _setTarget(tg, fast);
-          // escolheu o alvo: fecha a janela para não cobrir a imagem
-          if (changedTarget) Navigator.of(ctx).pop();
-        },
-      ),
-    );
+  void _togglePanel(String p) {
+    HapticFeedback.selectionClick();
+    setState(() => _panel = _panel == p ? null : p);
   }
 
   // ---------------- Captura ----------------
 
   Future<void> _shutter() async {
     if (capturing || countdown != null) return;
+    if (sweepMode) {
+      if (sweep != null) {
+        await _endSweep('Varredura parada');
+      } else {
+        await _startSweepChecked();
+      }
+      return;
+    }
     if (recording) {
       await _stopRecording();
       return;
@@ -942,7 +1013,10 @@ class _CameraScreenState extends State<CameraScreen> with WidgetsBindingObserver
                   title: const Text('Modo foto (em vez de vídeo)'),
                   value: photoMode,
                   onChanged: (v) {
-                    setSheet(() => photoMode = v);
+                    setSheet(() {
+                      photoMode = v;
+                      sweepMode = false;
+                    });
                     setState(() {});
                   },
                 ),
@@ -962,6 +1036,15 @@ class _CameraScreenState extends State<CameraScreen> with WidgetsBindingObserver
                     setSheet(() => invTilt = v);
                     setState(() {});
                     _savePrefs();
+                  },
+                ),
+                ListTile(
+                  leading: const Icon(Icons.science_outlined),
+                  title: const Text('Teste: comando de posição'),
+                  subtitle: const Text('Gira 30° e volta usando o comando do app original (veja o log)'),
+                  onTap: () {
+                    Navigator.pop(ctx);
+                    _testAngleCommand();
                   },
                 ),
                 ListTile(
@@ -1084,44 +1167,353 @@ class _CameraScreenState extends State<CameraScreen> with WidgetsBindingObserver
     );
   }
 
+  // ---------------- Varredura de horizonte ----------------
+
+  Widget _sweepBar() {
+    final sw = sweep!;
+    return Container(
+      padding: const EdgeInsets.fromLTRB(12, 6, 6, 6),
+      decoration: BoxDecoration(color: djiFundo, borderRadius: BorderRadius.circular(10)),
+      child: Row(
+        children: [
+          const Icon(Icons.panorama_horizontal, size: 18, color: amarelo),
+          const SizedBox(width: 8),
+          Expanded(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text('Varredura ${sw.cfg.describe()}', style: const TextStyle(fontSize: 12)),
+                const SizedBox(height: 4),
+                LinearProgressIndicator(value: sw.progress, color: amarelo),
+              ],
+            ),
+          ),
+          TextButton(onPressed: () => _endSweep('Varredura parada'), child: const Text('Parar')),
+        ],
+      ),
+    );
+  }
+
+  bool _sweepReady() {
+    if (!gimbal.connected) {
+      _toast('Conecte o gimbal primeiro');
+      return false;
+    }
+    if (!calib.valid || calib.panRate <= 5) {
+      _toast('Calibre o gimbal antes (ícone do gimbal → Calibrar)');
+      return false;
+    }
+    return true;
+  }
+
+  Future<void> _startSweepChecked() async {
+    if (sweep != null || !_sweepReady()) return;
+    await _startSweep();
+  }
+
+  /// Cartão de ajustes da varredura (lado direito, como o painel da DJI).
+  Widget _sweepCard() {
+    return Glass(
+      child: SizedBox(
+        width: 214,
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            const Row(children: [
+              Icon(Icons.panorama_horizontal, size: 18, color: amarelo),
+              SizedBox(width: 6),
+              Text('Varredura', style: TextStyle(fontSize: 15, fontWeight: FontWeight.w700)),
+            ]),
+            const SizedBox(height: 8),
+            DjiStepSlider<double>(
+              label: 'Ângulo',
+              values: const [30, 60, 90, 120, 180, 270, 360],
+              selected: sweepCfg.angle,
+              format: (a) => '${a.round()}°',
+              onChanged: (a) => setState(() => sweepCfg.angle = a),
+            ),
+            DjiStepSlider<int>(
+              label: 'Duração',
+              values: const [5, 10, 15, 20, 30, 45, 60, 90],
+              selected: sweepCfg.seconds,
+              format: (v) => '$v s',
+              onChanged: (v) => setState(() => sweepCfg.seconds = v),
+            ),
+            const SizedBox(height: 4),
+            Wrap(spacing: 6, runSpacing: 6, children: [
+              DjiToggle(
+                label: sweepCfg.toRight ? 'Para a direita →' : '← Para a esquerda',
+                on: true,
+                onTap: () => setState(() => sweepCfg.toRight = !sweepCfg.toRight),
+              ),
+              DjiToggle(
+                label: 'Vai e volta',
+                on: sweepCfg.pingPong,
+                onTap: () => setState(() => sweepCfg.pingPong = !sweepCfg.pingPong),
+              ),
+              DjiToggle(
+                label: 'Gravar junto',
+                on: sweepCfg.record,
+                onTap: () => setState(() => sweepCfg.record = !sweepCfg.record),
+              ),
+            ]),
+            const SizedBox(height: 10),
+            DjiBigButton(label: 'Iniciar', icon: Icons.play_arrow, onTap: _startSweepChecked),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Future<void> _startSweep() async {
+    _setTarget(TrackTarget.off, fastMove);
+    // trava foco e exposição para o vídeo não piscar ao passar do claro para o escuro
+    _sweepLocked = !aeAfLocked;
+    if (_sweepLocked) await _toggleLock();
+    _sweepRecording = false;
+    if (sweepCfg.record && !recording) {
+      if (photoMode) setState(() => photoMode = false);
+      await _startRecording();
+      _sweepRecording = recording;
+    }
+    AppLog.add('VARREDURA', 'Início: ${sweepCfg.describe()} (giro ${gimbal.yawUnwrapped?.toStringAsFixed(0)}°)');
+    setState(() => sweep = SweepRun(gimbal, calib, sweepCfg));
+  }
+
+  Future<void> _endSweep(String msg) async {
+    if (sweep == null) return;
+    AppLog.add('VARREDURA', '$msg (giro ${gimbal.yawUnwrapped?.toStringAsFixed(0)}°)');
+    setState(() => sweep = null);
+    idleSends = 0;
+    for (var i = 0; i < 3; i++) {
+      gimbal.sendSpeed(128, 128);
+    }
+    if (_sweepRecording && recording) await _stopRecording();
+    _sweepRecording = false;
+    if (_sweepLocked && aeAfLocked) await _toggleLock();
+    _sweepLocked = false;
+    _toast(msg);
+  }
+
+  /// Testa o comando de posição descoberto no app original ("vá para X graus").
+  Future<void> _testAngleCommand() async {
+    if (!gimbal.connected) {
+      _toast('Conecte o gimbal primeiro');
+      return;
+    }
+    _setTarget(TrackTarget.off, fastMove);
+    setState(() => calibrating = true); // o laço de controle fica quieto durante o teste
+    _toast('Testando: o gimbal deve girar ~30° e voltar');
+    String a() => 'giro ${gimbal.yaw?.toStringAsFixed(1)}° incl. ${gimbal.pitch?.toStringAsFixed(1)}° '
+        'rol. ${gimbal.roll?.toStringAsFixed(1)}°';
+    try {
+      AppLog.add('TESTE', 'Antes: ${a()}');
+      gimbal.sendAngle(yaw: 30, speed: 6000);
+      for (var i = 1; i <= 4; i++) {
+        await Future.delayed(const Duration(milliseconds: 750));
+        AppLog.add('TESTE', '${i * 0.75}s depois de pedir +30°: ${a()}');
+      }
+      gimbal.sendAngle(yaw: 0, speed: 6000);
+      for (var i = 1; i <= 4; i++) {
+        await Future.delayed(const Duration(milliseconds: 750));
+        AppLog.add('TESTE', '${i * 0.75}s depois de pedir 0°: ${a()}');
+      }
+    } finally {
+      for (var i = 0; i < 3; i++) {
+        gimbal.sendSpeed(128, 128);
+      }
+      if (mounted) setState(() => calibrating = false);
+    }
+    _toast('Teste concluído: me mande o log');
+  }
+
+  /// Centraliza o gimbal com o comando de posição (giro 0°, inclinação 0°).
+  Future<void> _recenter() async {
+    if (!gimbal.connected) {
+      _toast('Conecte o gimbal primeiro');
+      return;
+    }
+    _setTarget(TrackTarget.off, fastMove);
+    setState(() => calibrating = true); // o laço de controle fica quieto enquanto ele gira
+    AppLog.add('GIMBAL', 'Centralizar (comando de posição); antes: giro ${gimbal.yaw?.toStringAsFixed(1)}°');
+    gimbal.sendAngle(yaw: 0, pitch: 0, speed: 6000);
+    _toast('Centralizando');
+    await Future.delayed(const Duration(milliseconds: 2500));
+    AppLog.add('GIMBAL', 'Centralizar; depois: giro ${gimbal.yaw?.toStringAsFixed(1)}° incl. ${gimbal.pitch?.toStringAsFixed(1)}°');
+    if (mounted) setState(() => calibrating = false);
+  }
+
+  Future<void> _toggleTorch() async {
+    final c = ctrl;
+    if (c == null) return;
+    try {
+      await c.setFlashMode(torch ? FlashMode.off : FlashMode.torch);
+      setState(() => torch = !torch);
+    } catch (_) {
+      _toast('Esta câmera não tem lanterna');
+    }
+  }
+
   void _openLog() {
     Navigator.of(context).push(MaterialPageRoute(builder: (_) => const LogScreen()));
   }
 
   // ---------------- Tela (estilo DJI) ----------------
 
+  /// Converte um retângulo da imagem da IA para a tela.
+  Rect _toScreen(Rect r, Size size) {
+    final s = imgSize!;
+    final sx = size.width / s.width, sy = size.height / s.height;
+    var left = r.left * sx, right = r.right * sx;
+    if (_isFront) {
+      final l = size.width - right;
+      right = size.width - left;
+      left = l;
+    }
+    return Rect.fromLTRB(left, r.top * sy, right, r.bottom * sy);
+  }
+
+  /// Dica do modo Objeto (o que fazer agora).
+  String? _boxHint() {
+    if (target != TrackTarget.objeto || cleanMode || _drawRect != null) return null;
+    if (!boxTrack.active && _pendingBox == null) return 'Arraste o dedo para desenhar um quadrado no alvo';
+    if (boxTrack.lostFrames > 8) return 'Procurando o alvo...';
+    return null;
+  }
+
+  /// Terminou de desenhar: guarda o quadrado (0..1 na imagem em pé) e liga o modo Objeto.
+  void _startBoxTrack(Rect r, Size size) {
+    if (r.width < 28 || r.height < 28) return; // pequeno demais: foi só um toque
+    var l = r.left / size.width, rr = r.right / size.width;
+    if (_isFront) {
+      final t = 1 - rr;
+      rr = 1 - l;
+      l = t;
+    }
+    final norm = Rect.fromLTRB(
+      l.clamp(0.0, 1.0).toDouble(),
+      (r.top / size.height).clamp(0.0, 1.0).toDouble(),
+      rr.clamp(0.0, 1.0).toDouble(),
+      (r.bottom / size.height).clamp(0.0, 1.0).toDouble(),
+    );
+    _setTarget(TrackTarget.objeto, fastMove, quiet: true);
+    _pendingBox = norm;
+    _panel = null;
+    HapticFeedback.mediumImpact();
+  }
+
   Widget _preview() {
     final c = ctrl;
     if (c == null || !c.value.isInitialized) {
-      return const Center(child: CircularProgressIndicator(color: azulBm));
+      return const Center(child: CircularProgressIndicator(color: amarelo));
     }
     return Center(
       child: CameraPreview(
         c,
-        child: LayoutBuilder(
-          builder: (ctx, box) => GestureDetector(
-            behavior: HitTestBehavior.opaque,
-            onTapUp: (d) {
-              if (proOpen) {
-                setState(() => proOpen = false);
-                return;
-              }
-              _onPreviewTap(d, box.biggest);
-            },
-            child: CustomPaint(
-              size: box.biggest,
-              painter: OverlayPainter(
-                box: tracking ? mainBox : null,
-                others: tracking ? otherBoxes : const [],
-                imageSize: imgSize,
-                mirror: _isFront,
-                grid: showGrid,
-                focus: focusPt,
-                locked: aeAfLocked,
+        child: LayoutBuilder(builder: (ctx, box) {
+          final size = box.biggest;
+          final mb = mainBox;
+          final r = (tracking && mb != null && imgSize != null) ? _toScreen(mb, size) : null;
+          final roll = gimbal.roll;
+          return Stack(
+            fit: StackFit.expand,
+            children: [
+              GestureDetector(
+                behavior: HitTestBehavior.opaque,
+                onTapUp: (d) {
+                  if (_panel != null) {
+                    setState(() => _panel = null);
+                    return;
+                  }
+                  _onPreviewTap(d, size);
+                },
+                // arrastar o dedo desenha o quadrado do alvo (como o ActiveTrack da DJI)
+                onPanStart: (d) {
+                  if (_panel != null || sweep != null) return;
+                  setState(() {
+                    _dragStart = d.localPosition;
+                    _drawRect = Rect.fromPoints(d.localPosition, d.localPosition);
+                  });
+                },
+                onPanUpdate: (d) {
+                  final s0 = _dragStart;
+                  if (s0 == null) return;
+                  setState(() => _drawRect = Rect.fromPoints(s0, d.localPosition));
+                },
+                onPanEnd: (_) {
+                  final r = _drawRect;
+                  setState(() {
+                    _drawRect = null;
+                    _dragStart = null;
+                  });
+                  if (r != null) _startBoxTrack(r, size);
+                },
+                onPanCancel: () => setState(() {
+                  _drawRect = null;
+                  _dragStart = null;
+                }),
+                child: CustomPaint(
+                  size: size,
+                  painter: OverlayPainter(
+                    box: tracking ? mainBox : null,
+                    others: tracking ? otherBoxes : const [],
+                    imageSize: imgSize,
+                    mirror: _isFront,
+                    grid: showGrid && !cleanMode,
+                    focus: focusPt,
+                    locked: aeAfLocked,
+                  ),
+                ),
               ),
-            ),
-          ),
-        ),
+              if (showLevel && !cleanMode && gimbal.connected && roll != null)
+                IgnorePointer(child: CustomPaint(painter: LevelPainter(roll))),
+              if (_drawRect != null)
+                Positioned.fromRect(
+                  rect: _drawRect!,
+                  child: IgnorePointer(
+                    child: Container(
+                      decoration: BoxDecoration(
+                        color: const Color(0x222FD27A),
+                        border: Border.all(color: djiVerde, width: 2),
+                      ),
+                    ),
+                  ),
+                ),
+              if (_boxHint() != null)
+                Positioned(
+                  top: 10,
+                  left: 0,
+                  right: 0,
+                  child: IgnorePointer(
+                    child: Center(
+                      child: Glass(
+                        radius: 10,
+                        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 7),
+                        child: Text(_boxHint()!, style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w600)),
+                      ),
+                    ),
+                  ),
+                ),
+              // botão verde "X" no canto do alvo, como na DJI
+              if (r != null)
+                Positioned(
+                  left: (r.right - 13).clamp(0.0, math.max(0.0, size.width - 26)).toDouble(),
+                  top: (r.top - 13).clamp(0.0, math.max(0.0, size.height - 26)).toDouble(),
+                  child: GestureDetector(
+                    onTap: () => _setTarget(TrackTarget.off, fastMove),
+                    child: Container(
+                      width: 26,
+                      height: 26,
+                      decoration: const BoxDecoration(color: djiVerde, shape: BoxShape.circle),
+                      child: const Icon(Icons.close, size: 16, color: Colors.white),
+                    ),
+                  ),
+                ),
+            ],
+          );
+        }),
       ),
     );
   }
@@ -1162,10 +1554,16 @@ class _CameraScreenState extends State<CameraScreen> with WidgetsBindingObserver
     _toast(timerSec == 0 ? 'Timer desligado' : 'Timer ${timerSec}s');
   }
 
+  int get _modeIdx => sweepMode ? 2 : (photoMode ? 0 : 1);
+
   void _setMode(int i) {
-    if (recording) return;
+    if (recording || sweep != null) return;
     HapticFeedback.selectionClick();
-    setState(() => photoMode = i == 0);
+    setState(() {
+      photoMode = i == 0;
+      sweepMode = i == 2;
+      _panel = null;
+    });
     _savePrefs();
   }
 
@@ -1191,40 +1589,89 @@ class _CameraScreenState extends State<CameraScreen> with WidgetsBindingObserver
         ]),
       );
 
-  /// Barra de status do canto superior direito.
-  Widget _statusBar() {
+  Widget _topIcon(IconData i, VoidCallback f, {bool active = false, String? tag, double width = 50}) =>
+      DjiIcon(icon: i, size: 23, width: width, active: active, tag: tag, onTap: f);
+
+  /// Barra de cima: atalhos à esquerda, gravação no meio, gimbal e bateria à direita.
+  Widget _topBar({required bool portrait}) {
     final g = gimbal.connected;
-    return Row(
-      mainAxisSize: MainAxisSize.min,
-      children: [
-        DjiPill(
-          icon: Icons.control_camera,
-          text: g ? (gimbal.yaw != null ? '${gimbal.yaw!.toStringAsFixed(0)}°' : 'OK') : 'Sem gimbal',
-          color: g ? Colors.white : Colors.orangeAccent,
-          onTap: g ? null : gimbal.autoConnect,
-        ),
-        DjiPill(
-          icon: trackTargetIcon(target),
-          text: tracking ? (fastMove ? 'Esporte' : 'Vlog') : '',
-          color: tracking ? amarelo : Colors.white70,
-          onTap: _openTrackSheet,
-        ),
-        DjiPill(text: '${_resNames[resIdx]} · $fps', onTap: _pickRes),
-        DjiPill(text: '${zoom.toStringAsFixed(zoom < 1 ? 1 : 0)}x', onTap: _pickZoom),
-      ],
+    final m = gimbal.gimbalMode;
+    final w = portrait ? 44.0 : 50.0;
+    return Container(
+      decoration: portrait
+          ? null
+          : const BoxDecoration(
+              gradient: LinearGradient(
+                begin: Alignment.topCenter,
+                end: Alignment.bottomCenter,
+                colors: [Color(0x80000000), Color(0x00000000)],
+              ),
+            ),
+      child: Row(
+        children: [
+          _topIcon(Icons.settings_outlined, _openSettings, width: w),
+          _topIcon(torch ? Icons.flashlight_on : Icons.flashlight_off_outlined, _toggleTorch, active: torch, width: w),
+          _topIcon(Icons.grid_on, () {
+            setState(() => showGrid = !showGrid);
+            _savePrefs();
+          }, active: showGrid, width: w),
+          _topIcon(timerSec == 0 ? Icons.timer_off_outlined : Icons.timer_outlined, _cycleTimer,
+              active: timerSec > 0, tag: timerSec == 0 ? null : '${timerSec}s', width: w),
+          _topIcon(Icons.center_focus_strong_outlined, _toggleLock,
+              active: aeAfLocked, tag: aeAfLocked ? 'L' : null, width: w),
+          _topIcon(Icons.visibility_off_outlined, () => setState(() {
+                cleanMode = true;
+                _panel = null;
+              }), width: w),
+          const Spacer(),
+          if (recording && !portrait) _recBadge(),
+          const Spacer(),
+          if (g && m != null && m < Gimbal.modeShort.length)
+            GestureDetector(
+              onTap: () => _togglePanel('gimbal'),
+              child: Container(
+                margin: const EdgeInsets.only(right: 6),
+                padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                decoration: BoxDecoration(
+                  border: Border.all(color: Colors.white70),
+                  borderRadius: BorderRadius.circular(4),
+                ),
+                child: Text(Gimbal.modeShort[m], style: const TextStyle(fontSize: 11, fontWeight: FontWeight.w800)),
+              ),
+            ),
+          GestureDetector(
+            onTap: g ? () => _togglePanel('gimbal') : gimbal.autoConnect,
+            behavior: HitTestBehavior.opaque,
+            child: Padding(
+              padding: const EdgeInsets.fromLTRB(6, 12, 10, 12),
+              child: g
+                  ? DjiBattery(level: gimbal.battery, device: Icons.control_camera)
+                  : const Row(mainAxisSize: MainAxisSize.min, children: [
+                      Icon(Icons.bluetooth_searching, size: 18, color: Colors.orangeAccent),
+                      SizedBox(width: 4),
+                      Text('Sem gimbal',
+                          style: TextStyle(fontSize: 12, fontWeight: FontWeight.w600, color: Colors.orangeAccent)),
+                    ]),
+            ),
+          ),
+        ],
+      ),
     );
   }
 
-  /// Leitura de exposição embaixo da imagem.
-  Widget _readout() => GestureDetector(
-        onTap: () => setState(() => proOpen = !proOpen),
-        child: Container(
-          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
-          decoration: BoxDecoration(color: Colors.black38, borderRadius: BorderRadius.circular(6)),
-          child: Text(
-            'OBT AUTO    ISO AUTO    EV ${_evText()}${aeAfLocked ? '    AE/AF L' : ''}',
-            style: const TextStyle(fontSize: 12.5, fontWeight: FontWeight.w600, letterSpacing: 0.3),
-          ),
+  /// Telemetria embaixo da imagem (toque para abrir o painel profissional).
+  Widget _telemetry() => GestureDetector(
+        onTap: () => _togglePanel('pro'),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            DjiStat(
+                label: 'Exposição', value: aeAfLocked ? 'AE/AF L' : 'AUTO', color: aeAfLocked ? amarelo : Colors.white),
+            DjiStat(label: 'EV', value: _evText()),
+            DjiStat(label: 'RES&FPS', value: '${_resNames[resIdx]} $fps'),
+            DjiStat(label: 'Zoom', value: '${zoom.toStringAsFixed(1)}x'),
+            if (gimbal.connected && gimbal.yaw != null) DjiStat(label: 'Giro', value: '${gimbal.yaw!.toStringAsFixed(0)}°'),
+          ],
         ),
       );
 
@@ -1358,56 +1805,311 @@ class _CameraScreenState extends State<CameraScreen> with WidgetsBindingObserver
                 shadows: [Shadow(blurRadius: 12, color: Colors.black54)])),
       );
 
-  /// Ícones da coluna esquerda (ou da barra de cima no modo vertical).
-  List<Widget> _toolIcons() => [
-        DjiIcon(icon: Icons.tune, active: proOpen, onTap: () => setState(() => proOpen = !proOpen)),
+  /// Coluna da esquerda: resolução, exposição, rastreio, gimbal e "…".
+  List<Widget> _leftTools() => [
+        DjiBadge(top: _resNames[resIdx], bottom: '${fps}FPS', onTap: _pickRes),
+        DjiBadge(top: aeAfLocked ? 'AE L' : 'AUTO', active: proOpen, onTap: () => _togglePanel('pro')),
         DjiIcon(
-          icon: timerSec == 0 ? Icons.timer_off_outlined : Icons.timer_outlined,
-          tag: timerSec == 0 ? null : '$timerSec',
-          active: timerSec > 0,
-          onTap: _cycleTimer,
+          icon: tracking ? trackTargetIcon(target) : Icons.filter_center_focus,
+          tag: tracking ? (fastMove ? 'E' : 'V') : null,
+          active: tracking || _panel == 'rastreio',
+          onTap: () => _togglePanel('rastreio'),
         ),
-        DjiIcon(
+        DjiIcon(icon: Icons.control_camera, active: _panel == 'gimbal', onTap: () => _togglePanel('gimbal')),
+        DjiIcon(icon: Icons.more_horiz, active: _panel == 'mais', onTap: () => _togglePanel('mais')),
+      ];
+
+  /// Lista do "…" (como "Tracking+ / Pro Framing Grid" da DJI).
+  Widget _moreList() => DjiPopList(items: [
+        DjiMenuItem(
+          icon: Icons.track_changes,
+          label: 'Rastreio de IA',
+          detail: tracking ? '${trackTargetName(target)} · ${fastMove ? 'Esporte' : 'Vlog'}' : 'Desligado',
+          active: tracking,
+          onTap: () => _togglePanel('rastreio'),
+        ),
+        DjiMenuItem(
+          icon: Icons.panorama_horizontal,
+          label: 'Varredura de horizonte',
+          active: sweepMode,
+          onTap: () => _setMode(2),
+        ),
+        DjiMenuItem(
           icon: Icons.grid_on,
+          label: 'Grade de enquadramento',
           active: showGrid,
           onTap: () {
             setState(() => showGrid = !showGrid);
             _savePrefs();
           },
         ),
-        DjiIcon(icon: Icons.center_focus_strong_outlined, tag: aeAfLocked ? 'L' : null, active: aeAfLocked, onTap: _toggleLock),
-        DjiIcon(icon: Icons.more_horiz, onTap: _openSettings),
-      ];
+        DjiMenuItem(
+          icon: Icons.straighten,
+          label: 'Nível do horizonte',
+          active: showLevel,
+          onTap: () {
+            setState(() => showLevel = !showLevel);
+            _savePrefs();
+          },
+        ),
+        DjiMenuItem(
+          icon: Icons.visibility_off_outlined,
+          label: 'Tela limpa',
+          onTap: () => setState(() {
+            cleanMode = true;
+            _panel = null;
+          }),
+        ),
+        DjiMenuItem(
+          icon: Icons.settings_outlined,
+          label: 'Ajustes',
+          onTap: () {
+            setState(() => _panel = null);
+            _openSettings();
+          },
+        ),
+        DjiMenuItem(
+          icon: Icons.receipt_long,
+          label: 'Registro (log)',
+          onTap: () {
+            setState(() => _panel = null);
+            _openLog();
+          },
+        ),
+      ]);
 
-  Widget _trackButton() => DjiIcon(
-        icon: trackTargetIcon(target),
-        tag: tracking ? (fastMove ? 'E' : 'V') : 'off',
-        active: tracking,
-        onTap: _openTrackSheet,
+  static const _trackOrder = [TrackTarget.off, TrackTarget.rosto, TrackTarget.corpo, TrackTarget.grupo, TrackTarget.objeto];
+
+  /// Escolha do alvo (barra de baixo) + estilo do movimento (etiqueta acima).
+  Widget _trackPanel() => Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          DjiChip(
+            icon: fastMove ? Icons.directions_run : Icons.videocam_outlined,
+            label: fastMove ? 'Esporte (rápido)' : 'Vlog (suave)',
+            color: fastMove ? amarelo : djiVerde,
+            onTap: () => _setTarget(target, !fastMove),
+          ),
+          const SizedBox(height: 8),
+          DjiSegment(
+            items: const [
+              (Icons.block, 'Desligado'),
+              (Icons.face, 'Rosto'),
+              (Icons.accessibility_new, 'Corpo'),
+              (Icons.groups, 'Grupo'),
+              (Icons.crop_free, 'Objeto'),
+            ],
+            selected: _trackOrder.indexOf(target),
+            onSelect: (i) {
+              _setTarget(_trackOrder[i], fastMove);
+              if (_trackOrder[i] != TrackTarget.off) setState(() => _panel = null);
+            },
+          ),
+        ],
       );
 
-  Widget _galleryButton() => DjiIcon(icon: Icons.slideshow_outlined, onTap: _openMedia);
-
-  /// Camadas por cima da imagem (status, gravação, leitura, painel).
-  Widget _overlay({required bool portrait}) {
-    return Stack(
-      fit: StackFit.expand,
-      children: [
-        _preview(),
-        Positioned(top: 8, right: 8, child: _statusBar()),
-        if (recording) Positioned(top: 8, left: 0, right: 0, child: Center(child: _recBadge())),
-        if (showDebug && !proOpen) Positioned(left: 8, top: portrait ? 44 : 44, child: _debugPanel()),
-        if (countdown != null) _countdown(),
-        Positioned(bottom: 8, left: 0, right: 0, child: Center(child: _readout())),
-        if (proOpen)
-          Positioned(
-            left: 8,
-            top: 8,
-            bottom: portrait ? null : 8,
-            child: _proPanel(portrait ? 300 : 250),
-          ),
-      ],
+  /// Cartão do gimbal: conexão, bateria, modo, ângulos e ações.
+  Widget _gimbalCard() {
+    final g = gimbal.connected;
+    final m = gimbal.gimbalMode;
+    final pct = gimbal.batteryPct;
+    String deg(double? v) => v == null ? '--' : '${v.toStringAsFixed(0)}°';
+    return Glass(
+      child: SizedBox(
+        width: 250,
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Row(children: [
+              Icon(g ? Icons.bluetooth_connected : Icons.bluetooth_disabled,
+                  size: 18, color: g ? djiVerde : Colors.orangeAccent),
+              const SizedBox(width: 8),
+              Expanded(
+                child: Text(g ? gimbal.name : 'Gimbal desconectado',
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(fontSize: 14, fontWeight: FontWeight.w700)),
+              ),
+            ]),
+            const SizedBox(height: 2),
+            Text(gimbal.status, maxLines: 2, style: const TextStyle(fontSize: 11, color: Colors.white54)),
+            if (g) ...[
+              const SizedBox(height: 10),
+              Wrap(runSpacing: 6, children: [
+                DjiStat(
+                  label: 'Bateria',
+                  value: pct == null ? '--' : '$pct%',
+                  color: pct != null && pct <= 25 ? Colors.redAccent : Colors.white,
+                ),
+                DjiStat(
+                  label: 'Modo',
+                  value: m != null && m < Gimbal.modeNames.length ? Gimbal.modeNames[m] : '--',
+                ),
+              ]),
+              const SizedBox(height: 6),
+              Wrap(runSpacing: 6, children: [
+                DjiStat(label: 'Giro', value: deg(gimbal.yaw)),
+                DjiStat(label: 'Inclinação', value: deg(gimbal.pitch)),
+                DjiStat(label: 'Rolagem', value: deg(gimbal.roll)),
+              ]),
+              const SizedBox(height: 12),
+              Row(children: [
+                Expanded(child: DjiBigButton(label: 'Centralizar', icon: Icons.center_focus_strong, onTap: _recenter)),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: DjiBigButton(
+                    label: 'Calibrar',
+                    icon: Icons.tune,
+                    color: const Color(0x33FFFFFF),
+                    onTap: () {
+                      setState(() => _panel = null);
+                      _calibrate();
+                    },
+                  ),
+                ),
+              ]),
+            ] else ...[
+              const SizedBox(height: 12),
+              DjiBigButton(label: 'Conectar', icon: Icons.bluetooth_searching, onTap: gimbal.autoConnect),
+            ],
+          ],
+        ),
+      ),
     );
+  }
+
+  List<double> _zoomOpts() {
+    final o = <double>[];
+    if (maxZoom >= 3) {
+      o.add(3);
+    } else if (maxZoom >= 2) {
+      o.add(2);
+    }
+    o.add(1);
+    if (minZoom < 0.95) o.add(minZoom);
+    return o;
+  }
+
+  Widget _zoomPill() {
+    final zo = _zoomOpts();
+    if (zo.length < 2) return const SizedBox.shrink();
+    return DjiZoomPill(
+      options: zo,
+      value: zoom,
+      onSelect: (z) {
+        HapticFeedback.selectionClick();
+        _setZoom(z.clamp(minZoom, maxZoom).toDouble());
+      },
+    );
+  }
+
+  Widget _shutterBtn() => DjiShutter(
+        photo: photoMode && !sweepMode,
+        recording: recording || sweep != null,
+        onTap: _shutter,
+      );
+
+  static const _modeNames = ['Foto', 'Vídeo', 'Varredura'];
+
+  /// Coluna da direita (horizontal): lentes, disparador, galeria e modos.
+  Widget _rightColumn() => SizedBox(
+        width: 170,
+        child: Row(
+          children: [
+            SizedBox(width: 50, child: Center(child: _zoomPill())),
+            const SizedBox(width: 2),
+            SizedBox(
+              width: 80,
+              child: Column(
+                mainAxisAlignment: MainAxisAlignment.spaceEvenly,
+                children: [
+                  DjiIcon(icon: Icons.flip_camera_ios_outlined, onTap: _switchCamera),
+                  _shutterBtn(),
+                  DjiGallery(path: lastPath, onTap: _openMedia),
+                ],
+              ),
+            ),
+            Expanded(
+              child: Center(child: DjiModes(modes: _modeNames, selected: _modeIdx, onSelect: _setMode)),
+            ),
+          ],
+        ),
+      );
+
+  /// Tudo que fica por cima da imagem. [top] e [right] deixam espaço para as barras fixas.
+  List<Widget> _overlays({required bool portrait}) {
+    final top = portrait ? 4.0 : 50.0;
+    final right = portrait ? 8.0 : 176.0;
+    const left = 60.0;
+    final bottom = portrait ? 52.0 : 56.0;
+    if (cleanMode) {
+      return [
+        Positioned(
+          top: portrait ? 4 : 8,
+          left: 4,
+          child: DjiIcon(icon: Icons.visibility_outlined, onTap: () => setState(() => cleanMode = false)),
+        ),
+        if (recording) Positioned(top: 12, left: 0, right: 0, child: Center(child: _recBadge())),
+        if (!portrait) Positioned(right: 24, top: 0, bottom: 0, child: Center(child: _shutterBtn())),
+        if (sweep != null) Positioned(bottom: 12, left: 70, right: portrait ? 12 : 120, child: _sweepBar()),
+        if (countdown != null) _countdown(),
+      ];
+    }
+    return [
+      if (!portrait) Positioned(top: 0, left: 0, right: 0, child: _topBar(portrait: false)),
+      if (portrait && recording) Positioned(top: 8, left: 0, right: 0, child: Center(child: _recBadge())),
+      Positioned(
+        left: 2,
+        top: top,
+        bottom: portrait ? null : 8,
+        child: Column(
+          mainAxisSize: portrait ? MainAxisSize.min : MainAxisSize.max,
+          mainAxisAlignment: MainAxisAlignment.spaceEvenly,
+          children: _leftTools(),
+        ),
+      ),
+      if (!portrait) Positioned(right: 0, top: 52, bottom: 0, child: _rightColumn()),
+      if (portrait) Positioned(right: 8, top: 0, bottom: 0, child: Center(child: _zoomPill())),
+      if (_panel != 'rastreio' && sweep == null)
+        Positioned(
+          bottom: 6,
+          left: portrait ? 0 : left,
+          right: portrait ? 0 : right,
+          child: Center(child: FittedBox(fit: BoxFit.scaleDown, child: _telemetry())),
+        ),
+      if (showDebug && _panel == null) Positioned(left: left + 4, top: top + 4, child: _debugPanel()),
+      if (countdown != null) _countdown(),
+      if (sweep != null) Positioned(bottom: 10, left: left + 10, right: right + 10, child: _sweepBar()),
+      if (sweepMode && sweep == null && _panel == null)
+        Positioned(
+          right: portrait ? 60 : right,
+          top: top,
+          bottom: portrait ? bottom : 8,
+          child: Center(child: SingleChildScrollView(child: _sweepCard())),
+        ),
+      if (_panel == 'rastreio')
+        Positioned(
+          bottom: 8,
+          left: portrait ? 0 : left,
+          right: portrait ? 0 : right,
+          child: Center(child: FittedBox(fit: BoxFit.scaleDown, child: _trackPanel())),
+        ),
+      if (_panel == 'mais')
+        Positioned(
+          left: left,
+          top: top,
+          bottom: 8,
+          child: Align(alignment: Alignment.bottomLeft, child: SingleChildScrollView(child: _moreList())),
+        ),
+      if (_panel == 'gimbal')
+        Positioned(
+          left: left,
+          top: top,
+          bottom: 8,
+          child: Align(alignment: Alignment.centerLeft, child: SingleChildScrollView(child: _gimbalCard())),
+        ),
+      if (_panel == 'pro') Positioned(left: left, top: top, bottom: portrait ? null : 8, child: _proPanel(portrait ? 290 : 250)),
+    ];
   }
 
   @override
@@ -1419,63 +2121,33 @@ class _CameraScreenState extends State<CameraScreen> with WidgetsBindingObserver
     );
   }
 
-  /// Horizontal: ferramentas à esquerda, imagem no meio, disparo e modos à direita.
+  /// Horizontal: imagem na tela toda, controles flutuando por cima (estilo DJI).
   Widget _buildLandscape() {
-    return Row(
+    return Stack(
+      fit: StackFit.expand,
       children: [
-        SafeArea(
-          right: false,
-          child: SizedBox(
-            width: 64,
-            child: Column(mainAxisAlignment: MainAxisAlignment.spaceEvenly, children: _toolIcons()),
-          ),
-        ),
-        Expanded(child: _overlay(portrait: false)),
-        SafeArea(
-          left: false,
-          child: SizedBox(
-            width: 124,
-            child: Column(
-              children: [
-                const SizedBox(height: 6),
-                DjiIcon(icon: Icons.flip_camera_ios_outlined, onTap: _switchCamera),
-                const Spacer(),
-                Row(
-                  mainAxisAlignment: MainAxisAlignment.center,
-                  children: [
-                    DjiShutter(photo: photoMode, recording: recording, onTap: _shutter),
-                    DjiModes(modes: const ['Foto', 'Vídeo'], selected: photoMode ? 0 : 1, onSelect: _setMode),
-                  ],
-                ),
-                const SizedBox(height: 10),
-                _trackButton(),
-                const Spacer(),
-                _galleryButton(),
-                const SizedBox(height: 6),
-              ],
-            ),
-          ),
-        ),
+        _preview(),
+        SafeArea(child: Stack(children: _overlays(portrait: false))),
       ],
     );
   }
 
-  /// Vertical (Reels/TikTok): ferramentas em cima, imagem no meio, disparo embaixo.
+  /// Vertical (Reels/TikTok): barra em cima, imagem no meio, modos e disparador embaixo.
   Widget _buildPortrait() {
     return Column(
       children: [
-        SafeArea(
-          bottom: false,
-          child: Row(mainAxisAlignment: MainAxisAlignment.spaceEvenly, children: _toolIcons()),
+        SafeArea(bottom: false, child: _topBar(portrait: true)),
+        Expanded(
+          child: Stack(
+            fit: StackFit.expand,
+            children: [
+              _preview(),
+              ..._overlays(portrait: true),
+            ],
+          ),
         ),
-        Expanded(child: _overlay(portrait: true)),
         const SizedBox(height: 6),
-        DjiModes(
-          modes: const ['Foto', 'Vídeo'],
-          selected: photoMode ? 0 : 1,
-          onSelect: _setMode,
-          axis: Axis.horizontal,
-        ),
+        DjiModes(modes: _modeNames, selected: _modeIdx, onSelect: _setMode, axis: Axis.horizontal),
         SafeArea(
           top: false,
           child: Padding(
@@ -1483,11 +2155,9 @@ class _CameraScreenState extends State<CameraScreen> with WidgetsBindingObserver
             child: Row(
               mainAxisAlignment: MainAxisAlignment.spaceEvenly,
               children: [
-                _galleryButton(),
-                _trackButton(),
-                DjiShutter(photo: photoMode, recording: recording, onTap: _shutter),
+                DjiGallery(path: lastPath, onTap: _openMedia),
+                _shutterBtn(),
                 DjiIcon(icon: Icons.flip_camera_ios_outlined, onTap: _switchCamera),
-                const SizedBox(width: 56),
               ],
             ),
           ),

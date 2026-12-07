@@ -404,8 +404,14 @@ class OverlayPainter extends CustomPainter {
     }
     if (b == null) return;
     final rect = toScreen(b);
+    canvas.drawRect(
+        rect,
+        Paint()
+          ..color = const Color(0x552FD27A)
+          ..style = PaintingStyle.stroke
+          ..strokeWidth = 1);
     final p = Paint()
-      ..color = amarelo
+      ..color = const Color(0xFF2FD27A)
       ..style = PaintingStyle.stroke
       ..strokeWidth = 2.5;
     final c = math.min(rect.width, rect.height) * 0.25;
