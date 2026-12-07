@@ -17,6 +17,7 @@ class Calib {
   int panDir; // +1: pan > 128 aumenta o ângulo de giro lido do gimbal
   int tiltDir; // +1: tilt > 128 aumenta a inclinação lida do gimbal
   bool exclusive; // o gimbal só obedece um eixo por vez (giro OU inclinação)
+  Map<double, double> panTable; // comando (0..1) -> graus/s medidos no giro
   bool valid;
 
   Calib({
@@ -28,8 +29,37 @@ class Calib {
     this.panDir = 0,
     this.tiltDir = 0,
     this.exclusive = true,
+    Map<double, double>? panTable,
     this.valid = false,
-  });
+  }) : panTable = panTable ?? {};
+
+  /// Comando (0..1) para girar a [degps] graus/s, usando a tabela medida
+  /// (ou a reta mínimo + rapidez, se a tabela não existir).
+  double cmdForRate(double degps) {
+    if (degps <= 0) return 0;
+    final ks = panTable.keys.toList()..sort();
+    if (ks.length >= 3) {
+      // tabela "sempre crescente" (o motor às vezes mede menos numa velocidade maior)
+      final pts = <(double, double)>[(0.0, 0.0)];
+      var best = 0.0;
+      for (final k in ks) {
+        final r = panTable[k]!;
+        if (r > best + 0.3) {
+          best = r;
+          pts.add((k, r));
+        }
+      }
+      for (var i = 1; i < pts.length; i++) {
+        final (s0, r0) = pts[i - 1];
+        final (s1, r1) = pts[i];
+        if (degps <= r1) return s0 + (s1 - s0) * (degps - r0) / (r1 - r0);
+      }
+      final (sl, rl) = pts.last;
+      final extra = panRate > 5 ? (degps - rl) / panRate : 0.0;
+      return (sl + extra).clamp(0.0, 0.9).toDouble();
+    }
+    return (panMin + degps / (panRate > 5 ? panRate : 140)).clamp(0.0, 0.9).toDouble();
+  }
 
   static Future<Calib> load() async {
     final p = await SharedPreferences.getInstance();
@@ -43,6 +73,10 @@ class Calib {
       panDir: p.getInt('cal_panDir') ?? 0,
       tiltDir: p.getInt('cal_tiltDir') ?? 0,
       exclusive: p.getBool('cal_excl') ?? true,
+      panTable: {
+        for (final s in p.getStringList('cal_panTable') ?? const <String>[])
+          if (s.split(':').length == 2) double.parse(s.split(':')[0]): double.parse(s.split(':')[1]),
+      },
       valid: true,
     );
   }
@@ -58,6 +92,7 @@ class Calib {
     await p.setInt('cal_panDir', panDir);
     await p.setInt('cal_tiltDir', tiltDir);
     await p.setBool('cal_excl', exclusive);
+    await p.setStringList('cal_panTable', [for (final e in panTable.entries) '${e.key}:${e.value}']);
   }
 
   static Future<void> clear() async {
@@ -208,6 +243,7 @@ class Calibrator {
       c.panDir = dirVotes >= 0 ? 1 : -1;
       c.panMin = _minSpeed(panRates);
       c.panRate = _slope(panRates);
+      c.panTable = Map.of(panRates);
 
       // ---- antes da inclinação: leva o eixo para perto do meio (longe dos limites) ----
       onProgress('Centralizando a inclinação...', 0.6);
