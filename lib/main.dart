@@ -179,6 +179,12 @@ class _CameraScreenState extends State<CameraScreen> with WidgetsBindingObserver
     WidgetsBinding.instance.addObserver(this);
     gimbal.addListener(_refresh);
     gimbal.onButton = _onGimbalButton;
+    _keys.setMethodCallHandler((call) async {
+      if (call.method != 'key') return;
+      final a = (call.arguments as Map?) ?? const {};
+      AppLog.add('BOTAO', 'Tecla ${a['code']} (${a['device']})');
+      if (mounted) _buttonShutter('tecla');
+    });
     HardwareKeyboard.instance.addHandler(_onKey);
     _startLevel();
     _init();
@@ -210,12 +216,27 @@ class _CameraScreenState extends State<CameraScreen> with WidgetsBindingObserver
     } catch (_) {}
   }
 
+  static const _keys = MethodChannel('gimbal/keys');
+  DateTime _lastBtnShot = DateTime(0);
+
+  /// Disparo por botão físico. O botão do gimbal pode chegar duas vezes
+  /// (pelo Bluetooth do app e como tecla de volume): ignora repetição em 1 s.
+  void _buttonShutter(String src) {
+    final now = DateTime.now();
+    if (now.difference(_lastBtnShot).inMilliseconds < 1000) {
+      AppLog.add('BOTAO', 'Disparo repetido ignorado ($src)');
+      return;
+    }
+    _lastBtnShot = now;
+    _shutter();
+  }
+
   /// Botões físicos do gimbal (chegam pelo estado, não como tecla).
   void _onGimbalButton(String b, int v) {
     AppLog.add('BOTAO', 'Gimbal: $b $v');
     if (!mounted) return;
     if (b == 'gravar') {
-      _shutter();
+      _buttonShutter('gimbal');
     } else if (b == 'gatilho') {
       // M01 (teste v0.38): ao apertar manda 15 (gatilho pressionado — o próprio
       // gimbal trava enquanto segura) e, ao soltar, 1/2/3 = número de toques
