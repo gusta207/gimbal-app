@@ -242,7 +242,6 @@ class _CameraScreenState extends State<CameraScreen> with WidgetsBindingObserver
     resIdx = prefs.getInt('res') ?? 1;
     fps = prefs.getInt('fps') ?? 30;
     calib = await Calib.load();
-    await gimbal.loadRollTrim();
     tracker.applyCalib(calib);
     aim.calib = calib;
     AppLog.add('CALIB', calib.valid ? 'Usando calibração: $calib' : 'Sem calibração (valores padrão)');
@@ -1400,7 +1399,11 @@ class _CameraScreenState extends State<CameraScreen> with WidgetsBindingObserver
       ('Posição aqui (modo 0)', () async => _posHere(0, 3000)),
       ('Posição aqui (modo 15)', () async => _posHere(15, 3000)),
       ('Posição aqui (vel 0)', () async => _posHere(0, 0)),
-      ('Posição +20° (modo 15)', () async => _posHere(15, 3000, 20)),
+      ('Posição +20° (modo 0)', () async {
+        _posHere(0, 3000, 20);
+        await Future.delayed(const Duration(milliseconds: 1500));
+        await gimbal.resumeSpeed();
+      }),
       ('Parar (velocidade 128)', () async {
         for (var i = 0; i < 3; i++) {
           gimbal.sendSpeed(128, 128);
@@ -1474,9 +1477,11 @@ class _CameraScreenState extends State<CameraScreen> with WidgetsBindingObserver
     _setTarget(TrackTarget.off, fastMove);
     setState(() => calibrating = true); // o laço de controle fica quieto enquanto ele gira
     AppLog.add('GIMBAL', 'Centralizar (comando de posição); antes: giro ${gimbal.yaw?.toStringAsFixed(1)}°');
+    // modo 0 a 60°/s; espera chegar antes de soltar (o modo 15 solta o gimbal)
+    final dist = math.max((gimbal.yaw ?? 90).abs(), (gimbal.pitch ?? 0).abs());
     gimbal.sendAngle(yaw: 0, pitch: 0, speed: 6000);
     _toast('Centralizando');
-    await Future.delayed(const Duration(milliseconds: 2500));
+    await Future.delayed(Duration(milliseconds: (dist / 60 * 1000).round().clamp(800, 4000).toInt() + 500));
     AppLog.add('GIMBAL', 'Centralizar; depois: giro ${gimbal.yaw?.toStringAsFixed(1)}° incl. ${gimbal.pitch?.toStringAsFixed(1)}°');
     await gimbal.resumeSpeed();
     if (mounted) setState(() => calibrating = false);
@@ -2088,22 +2093,6 @@ class _CameraScreenState extends State<CameraScreen> with WidgetsBindingObserver
                 ),
               ]),
               const SizedBox(height: 6),
-              Row(children: [
-                const Text('Horizonte', style: TextStyle(fontSize: 12, color: Colors.white70)),
-                const Spacer(),
-                IconButton(
-                  visualDensity: VisualDensity.compact,
-                  icon: const Icon(Icons.rotate_left, size: 20),
-                  onPressed: () => gimbal.setRollTrim(gimbal.rollTrim - 0.4),
-                ),
-                Text('${gimbal.rollTrim >= 0 ? '+' : ''}${gimbal.rollTrim.toStringAsFixed(1)}°',
-                    style: const TextStyle(fontSize: 14, fontWeight: FontWeight.w700)),
-                IconButton(
-                  visualDensity: VisualDensity.compact,
-                  icon: const Icon(Icons.rotate_right, size: 20),
-                  onPressed: () => gimbal.setRollTrim(gimbal.rollTrim + 0.4),
-                ),
-              ]),
               Wrap(runSpacing: 6, children: [
                 DjiStat(label: 'Giro', value: deg(gimbal.yaw)),
                 DjiStat(label: 'Inclinação', value: deg(gimbal.pitch)),
