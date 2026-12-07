@@ -266,7 +266,15 @@ class AimTracker {
     if (want == 0 && ax.v.abs() < 8) ax.v = 0;
     if (ax.v == 0) return 0;
     // graus/s -> comando do motor (medido na calibração). dir: +1 se comando > 128 aumenta o ângulo
-    final cmd = (minOut + ax.v.abs() / rate).clamp(0.0, 0.9).toDouble();
+    // usa a curva medida na calibração: o motor quase não anda até ~20% e depois
+    // dispara (a reta "mínimo + rapidez" pedia força demais: passou de -12° para -51°
+    // no teste ao vivo da v0.30)
+    final tilt = identical(ax, _y);
+    final cmd = (calib.hasTable(tilt: tilt)
+            ? calib.cmdForRate(ax.v.abs(), tilt: tilt)
+            : (minOut + ax.v.abs() / rate))
+        .clamp(0.0, 0.9)
+        .toDouble();
     return ax.v.sign * cmd * dir;
   }
 
