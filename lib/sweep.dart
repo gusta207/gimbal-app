@@ -1,10 +1,11 @@
-import 'dart:math' as math;
-
 import 'calibration.dart';
 import 'gimbal.dart';
 
-/// Varredura de horizonte: gira de um ponto a outro em velocidade de cinema,
-/// com começo e fim suaves (curva em "S").
+/// Varredura de horizonte.
+///
+/// Desde a v0.27 usa o comando de posição do próprio gimbal (o mesmo do
+/// motionlapse do app original): o app diz "vá até X graus a Y°/s" e o
+/// motor faz o movimento sozinho, liso, sem o app ficar corrigindo.
 class SweepConfig {
   double angle; // graus
   int seconds; // duração de uma passada
@@ -18,45 +19,75 @@ class SweepConfig {
 
 class SweepRun {
   final Gimbal g;
-  final Calib calib;
+  final Calib calib; // não é mais usada (fica para não mudar quem chama)
   final SweepConfig cfg;
   SweepRun(this.g, this.calib, this.cfg);
 
-  double? _start;
-  double _t = 0;
-  int _dir = 1;
+  final _points = <double>[]; // alvos da passada (giro "sem volta", em graus)
+  int _i = 0;
+  int _dir = 1; // +1 aumenta o giro
+  double? _passStart;
+  int _pitch = 0;
+  DateTime _sentAt = DateTime.now();
+  double _legTime = 0; // segundos esperados para o trecho atual
   int passes = 0;
   bool done = false;
-  double lastErr = 0;
+  double lastErr = 0; // quanto falta para o alvo atual (log)
+  double progress = 0; // 0..1 da passada atual
 
-  double get progress => (_t / cfg.seconds).clamp(0.0, 1.0).toDouble();
+  double get speedDps => cfg.angle / cfg.seconds;
 
-  double step(double dt) {
+  /// Chamar a cada volta do laço de controle (não manda velocidade: o gimbal anda sozinho).
+  void tick() {
     final yaw = g.yawUnwrapped;
-    if (yaw == null || done) return 0;
-    if (_start == null) {
-      _start = yaw;
+    if (yaw == null || done) return;
+    if (_passStart == null) {
+      _passStart = yaw;
       _dir = cfg.toRight ? 1 : -1;
+      _pitch = (g.pitch ?? 0).round();
+      _plan(yaw);
+      _go(yaw);
+      return;
     }
-    _t += dt;
-    final T = cfg.seconds.toDouble();
-    if (_t >= T) {
-      passes++;
-      if (!cfg.pingPong) {
-        done = true;
-        return 0;
-      }
-      _start = _start! + _dir * cfg.angle;
-      _dir = -_dir;
-      _t = 0;
-    }
-    final u = _t / T;
-    final target = _start! + _dir * cfg.angle * (1 - math.cos(math.pi * u)) / 2;
-    final vel = _dir * cfg.angle * math.pi / (2 * T) * math.sin(math.pi * u);
+    progress = ((yaw - _passStart!) * _dir / cfg.angle).clamp(0.0, 1.0).toDouble();
+    final target = _points[_i];
     lastErr = target - yaw;
-    final want = (vel + 1.5 * lastErr).clamp(-60.0, 60.0).toDouble();
-    if (want.abs() < 0.3) return 0;
-    final cmd = calib.cmdForRate(want.abs());
-    return want.sign * cmd * calib.panDir;
+    final late = DateTime.now().difference(_sentAt).inMilliseconds / 1000 > _legTime * 1.5 + 3;
+    if (lastErr.abs() > 1.5 && !late) return;
+    if (_i < _points.length - 1) {
+      _i++;
+      _go(yaw);
+      return;
+    }
+    passes++;
+    if (!cfg.pingPong) {
+      done = true;
+      return;
+    }
+    // volta pelo mesmo caminho
+    _passStart = target;
+    _dir = -_dir;
+    _plan(target);
+    _go(yaw);
+  }
+
+  /// Divide a passada em trechos de até 120° (o gimbal vai sempre pelo caminho mais curto).
+  void _plan(double from) {
+    _points.clear();
+    final n = (cfg.angle / 120).ceil();
+    for (var k = 1; k <= n; k++) {
+      _points.add(from + _dir * cfg.angle * k / n);
+    }
+    _i = 0;
+  }
+
+  void _go(double yawNow) {
+    final t = _points[_i];
+    final speed = (speedDps * 100).round().clamp(30, 9000).toInt(); // em 0,01°/s
+    _legTime = (t - yawNow).abs() / speedDps;
+    _sentAt = DateTime.now();
+    // o gimbal entende o giro entre -180° e 180°
+    final raw = ((t + 180) % 360) - 180;
+    g.sendAngle(yaw: raw.round(), pitch: _pitch, speed: speed);
   }
 }
