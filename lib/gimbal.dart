@@ -36,6 +36,9 @@ class Gimbal extends ChangeNotifier {
   int? get batteryPct => battery == null ? null : (battery! >= 4 ? 100 : battery! == 3 ? 75 : battery! == 2 ? 50 : 25);
   int? gimbalMode; // 0 tudo segue, 1 só giro segue, 2 travado, 3 FPV, 4 spin, 5/6 "plus"
   int? direction; // 0 paisagem / 1 retrato (a confirmar)
+  /// Roda do gimbal girando: valor com sinal (+ aproxima, − afasta; 0 = parada).
+  /// É o "zoomValue" do app original (6º byte do estado).
+  int wheel = 0;
   int stateCount = 0;
   String? _lastStateRaw;
 
@@ -160,6 +163,8 @@ class Gimbal extends ChangeNotifier {
     battery = _batHist.map((e) => e.$2).reduce((a, b) => a > b ? a : b);
     gimbalMode = (x >> 24) & 0xF;
     direction = (x >> 32) & 0xF;
+    final wb = (x >> 40) & 0xFF;
+    wheel = wb >= 128 ? wb - 256 : wb;
     final btns = {'gravar': x & 0xF, 'M': (x >> 4) & 0xF, 'gatilho': (x >> 8) & 0xF, 'roda': (x >> 12) & 0xF};
     btns.forEach((k, v) {
       final before = _prevBtn[k] ?? 0;
